@@ -1,0 +1,14 @@
+{
+  "file": "tests/data/IQ_Fs60000000_Fc0_Bw60000000_1s.dat",
+  "sha256": "1170d87e145bcd0f216bbeacce58c10d8e6ac627871819bb68163ca02fb0005c",
+  "bytes": 240000000,
+  "sampleRateHz": 60000000,
+  "samples": 60000000,
+  "frames": 1000,
+  "windows": 199,
+  "coarseTracks": 258,
+  "refinedRecords": 115,
+  "refinedActivities": 276,
+  "preservedRecords": 96,
+  "preservedActivities": 258
+}
