@@ -59,6 +59,10 @@ $env:SS_DETECTION_TRT_ROOT = 'D:/project/signal_studio_rebuild/out/tasks/wideban
 
 Python 工具优先使用 `D:/profiles/anaconda/python.exe`。节点中间文件写到 `out/tasks/wideband-detection/<node>/{logs,diagnostics,assets,local-builds,deferred}/`，可复用环境写到 `out/toolchains/`；不在 `out/` 根目录堆放任务产物。见 [目录约定](docs/architecture/output-layout.md)。
 
+## Windows 绿色免安装包
+
+在已部署正式模型、CUDA DSP 和 oneMKL 的 Windows 构建机上运行 `./scripts/package-portable.ps1`。ZIP 和中文说明写入 `out/deliverables/portable-release/`。解压即可运行，无需激活，无使用期限。
+
 ## 验证与剩余限制
 
 U4 本轮 Debug/Release 均完成 **23/23 CTest、108/108 Qt UI，0 失败、0 跳过**。Debug CTest 合计 518.20 秒、UI 370.81 秒；Release 合计 126.36 秒、UI 69.06 秒，原 UI 480 秒保护不变。Debug 重新构建后 3 个 UI 程序身份变化，已完整重跑。正式模型原生 Debug **43/43**、Release **46/46**；Release 标记 U1/U2/U3 **8/8、10/10、12/12**，覆盖实际 IQ CPU DDC、来源快照、v6 重开及旧版备份。两配置宽/窄带 GPU/软件共 8 种模式的包验证和 smoke 各自全部通过；缺模型和受控无兼容推理设备两情景仍可使用标签、手动标记与历史。详见 [U4 验证](docs/implementation/annotation-interactions/U4/VALIDATION.md)和[原生验收](docs/implementation/annotation-interactions/U4/NATIVE_ACCEPTANCE.md)。
