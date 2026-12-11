@@ -53,7 +53,9 @@ struct BuiltPackage {
 };
 
 bool buildPackage(const QString& directory, const QByteArray& engineBytes,
-                  const QString& checkpoint, BuiltPackage& built) {
+                  const QString& checkpoint, BuiltPackage& built,
+                  const QString& profileId = QStringLiteral("ffscn-gui-iq-v1"),
+                  int downNums = 11) {
   if (!QDir().mkpath(directory)) return false;
   const auto canonical = QFileInfo(directory).canonicalFilePath();
   if (canonical.isEmpty()) return false;
@@ -61,9 +63,11 @@ bool buildPackage(const QString& directory, const QByteArray& engineBytes,
   const auto enginePath = QDir(canonical).filePath(engineName);
   const auto manifestPath = QDir(canonical).filePath("manifest.json");
   const auto engineSha = sha256(engineBytes);
+  const int minimumBins = downNums == 13 ? 4096 : 2048;
+  const int maximumBins = downNums == 13 ? 131072 : 65536;
   const QJsonObject manifest{
       {"schema", "signalstudio-detection-model-package-v2"},
-      {"profileId", "ffscn-gui-iq-v1"},
+      {"profileId", profileId},
       {"profileVersion", 1},
       {"adaptationVersion", 2},
       {"precision", "FP32"},
@@ -80,9 +84,9 @@ bool buildPackage(const QString& directory, const QByteArray& engineBytes,
       {"input", QJsonObject{{"name", "spectrum"},
                             {"dtype", "float32"},
                             {"layout", "contiguous-NCHW"},
-                            {"minShape", QJsonArray{1, 1, 1, 2048}},
-                            {"maxShape", QJsonArray{2, 1, 10, 65536}},
-                            {"downNums", 11},
+                            {"minShape", QJsonArray{1, 1, 1, minimumBins}},
+                            {"maxShape", QJsonArray{2, 1, 10, maximumBins}},
+                            {"downNums", downNums},
                             {"frequencyPowerOfTwo", true}}},
       {"heads", QJsonArray{head("hm"), head("bw"), head("off")}}};
   const auto manifestBytes = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
@@ -112,6 +116,8 @@ class FfscnEngineSwitchTests : public QObject {
   Q_OBJECT
  private slots:
   void validSelectionUpdatesActivePath();
+  void downNumsThirteenUsesItsOwnProfile();
+  void validatesRealConvertedPackage();
   void invalidManifestKeepsPreviousPackage();
 };
 
@@ -175,6 +181,84 @@ void FfscnEngineSwitchTests::validSelectionUpdatesActivePath() {
   QCOMPARE(readBytes(previousEnginePath), previousEngine);
   QCOMPARE(readBytes(package.manifestPath), package.manifestBytes);
   QCOMPARE(readBytes(package.enginePath), package.engineBytes);
+}
+
+void FfscnEngineSwitchTests::downNumsThirteenUsesItsOwnProfile() {
+  QTemporaryDir root;
+  QVERIFY(root.isValid());
+  const auto modelRoot = QDir(root.path()).filePath("detection-models");
+  const auto checkpoint =
+      QStringLiteral("aaaabbbbccccddddeeeeffff0000111122223333444455556666777788889999");
+  BuiltPackage package;
+  QVERIFY(buildPackage(
+      QDir(root.path()).filePath("packages/ffscn13"), "ffscn13-engine",
+      checkpoint, package, QStringLiteral("ffscn-hy-131072-v1"), 13));
+  FfscnActivePackage activated;
+  QString error;
+  QVERIFY2(activateFfscnEnginePackage(package.directory, modelRoot, activated,
+                                      error),
+           qPrintable(error));
+  QCOMPARE(activated.profileId, QStringLiteral("ffscn-hy-131072-v1"));
+  QCOMPARE(activated.downNums, 13);
+
+  DetectionRequest request;
+  request.profile = *findDetectionProfile("ffscn-hy-131072-v1");
+  QCOMPARE(request.profile.fftSize, 131072U);
+  request.parameters.batchSize = 2;
+  request.modelSha256 = package.engineSha.toStdString();
+  QJsonObject checked;
+  QVERIFY2(validateDetectionModelPackage(request, modelRoot, checked, error),
+           qPrintable(error));
+  QCOMPARE(checked["input"].toObject()["downNums"].toInt(), 13);
+
+  // The 11-stage profile must not resolve to the 13-stage package.
+  QString resolved;
+  QVERIFY(resolveDetectionPackageDirectory(modelRoot, "ffscn-gui-iq-v1",
+                                           resolved, error));
+  QCOMPARE(QFileInfo(resolved).absoluteFilePath(),
+           QFileInfo(QDir(modelRoot).filePath("ffscn-gui-iq-v1"))
+               .absoluteFilePath());
+  QVERIFY(resolveDetectionPackageDirectory(modelRoot, "ffscn-hy-131072-v1",
+                                           resolved, error));
+  QCOMPARE(resolved, package.directory);
+
+  // A down_nums=13 manifest cannot claim the 11-stage profile identity.
+  BuiltPackage mismatch;
+  QVERIFY(buildPackage(
+      QDir(root.path()).filePath("packages/mismatch"), "mismatch-engine",
+      checkpoint, mismatch, QStringLiteral("ffscn-gui-iq-v1"), 13));
+  QVERIFY(!activateFfscnEnginePackage(mismatch.directory, modelRoot, activated,
+                                      error));
+  QVERIFY(error.contains(QStringLiteral("down_nums")));
+}
+
+void FfscnEngineSwitchTests::validatesRealConvertedPackage() {
+  const auto directory = qEnvironmentVariable("SS_FFSCN_REAL_PACKAGE");
+  if (directory.isEmpty())
+    QSKIP("SS_FFSCN_REAL_PACKAGE is not set; real engine validation skipped");
+  FfscnActivePackage inspected;
+  QString error;
+  QVERIFY2(inspectFfscnEnginePackage(directory, inspected, error),
+           qPrintable(error));
+  QCOMPARE(inspected.profileId, QStringLiteral("ffscn-hy-131072-v1"));
+  QCOMPARE(inspected.downNums, 13);
+  QVERIFY(!inspected.engineSha256.isEmpty());
+  QTemporaryDir root;
+  QVERIFY(root.isValid());
+  const auto modelRoot = QDir(root.path()).filePath("detection-models");
+  FfscnActivePackage activated;
+  QVERIFY2(activateFfscnEnginePackage(inspected.packageDirectory, modelRoot,
+                                      activated, error),
+           qPrintable(error));
+  QString resolved;
+  QVERIFY(resolveDetectionPackageDirectory(modelRoot, "ffscn-hy-131072-v1",
+                                           resolved, error));
+  QCOMPARE(resolved, inspected.packageDirectory);
+  QVERIFY(resolveDetectionPackageDirectory(modelRoot, "ffscn-gui-iq-v1",
+                                           resolved, error));
+  QCOMPARE(QFileInfo(resolved).absoluteFilePath(),
+           QFileInfo(QDir(modelRoot).filePath("ffscn-gui-iq-v1"))
+               .absoluteFilePath());
 }
 
 void FfscnEngineSwitchTests::invalidManifestKeepsPreviousPackage() {

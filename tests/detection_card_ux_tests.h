@@ -150,12 +150,12 @@ inline void UxTests::uxD04_modelSpectrumMapping() {
   QCOMPARE(score->text(), QString("1.234"));
   QTest::keyClick(score, Qt::Key_Escape);
   QVERIFY(!score->property("invalid").toBool());
-  model->setCurrentIndex(model->findData("ffscn-17-experimental-v1"));
-  QVERIFY(model->currentText().contains("实验"));
-  QCOMPARE(spectrum->count(), 1);
-  QCOMPARE(spectrum->currentData().toInt(), 0);
-  QVERIFY(!spectrum->isEnabled());
-  QCOMPARE(card->request().spectrumMode, DetectionSpectrumMode::ModelDefault);
+  model->setCurrentIndex(model->findData("ffscn-hy-131072-v1"));
+  QVERIFY(model->currentText().contains(QStringLiteral("13阶")));
+  QCOMPARE(spectrum->count(), 5);
+  QVERIFY(spectrum->isEnabled());
+  QCOMPARE(card->request().profile.fftSize, 131072U);
+  QCOMPARE(card->request().profile.id, std::string("ffscn-hy-131072-v1"));
   qputenv("SS_ENABLE_DETECTION_TEST_FIXTURES", "1");
   card->hide();
   card->actionsWidget()->hide();
@@ -366,14 +366,13 @@ inline void UxTests::uxD08_preflightDetails() {
           preflight->text().contains("请"));
   QTRY_VERIFY(diagnostics->text().contains(card->validationError()));
   card->useVisibleRange();
-  // Experimental profile gives a deterministic model error without altering
-  // assets.
+  // The 13-stage profile has no package in this fixture, so its preflight
+  // reports the missing model package without touching assets.
   QVERIFY(uxDetectionReveal(window, model));
-  model->setCurrentIndex(model->findData("ffscn-17-experimental-v1"));
-  QVERIFY(preflight->text().contains("实验"));
-  QVERIFY(preflight->text().contains("请选择") ||
-          preflight->text().contains("选择已验证模型"));
-  QTRY_VERIFY(diagnostics->text().contains("模型包"));
+  model->setCurrentIndex(model->findData("ffscn-hy-131072-v1"));
+  QTRY_VERIFY2(preflight->text().contains(QStringLiteral("模型")),
+               qPrintable(preflight->text()));
+  QTRY_VERIFY(diagnostics->text().contains(QStringLiteral("模型包")));
   QTRY_VERIFY(diagnostics->text().contains(card->validationError()));
   QVERIFY(uxDetectionReveal(window, model));
   model->setCurrentIndex(model->findData("pipeline-fixture-v1"));

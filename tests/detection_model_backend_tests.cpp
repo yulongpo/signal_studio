@@ -326,7 +326,18 @@ void packageRejections() {
   check(!backend.infer({}, 1, output, error) &&
             output.hm == std::vector<float>{42},
         "No backend may infer before successful preflight");
-  snapshot = request("ffscn-17-experimental-v1");
+  // The 17-order option is no longer registered for selection. A stored
+  // request that still names it must fail closed instead of crashing.
+  DetectionRequest legacy;
+  legacy.profile.id = "ffscn-17-experimental-v1";
+  legacy.profile.version = 1;
+  legacy.profile.backend = DetectionBackendKind::Experimental17;
+  legacy.profile.fftSize = 131072;
+  legacy.profile.modelFrames = 10;
+  legacy.profile.modelHopFrames = 5;
+  legacy.profile.hopSeconds = .001;
+  legacy.parameters.batchSize = 2;
+  snapshot = legacy;
   check(
       !backend.load(snapshot, error) && error.contains("unvalidated"),
       "Experimental 17-order profile is rejected rather than resized/fallback");

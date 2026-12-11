@@ -279,8 +279,76 @@ if(WIN32 AND SS_DEPLOY_RUNTIME)
     ss_stage_mkl_runtime(SignalStudio)
 endif()
 
+add_executable(SignalStudioFfscnConverter WIN32
+    tools/ffscn_converter/main.cpp
+    tools/ffscn_converter/converter_window.cpp
+    tools/ffscn_converter/converter_window.h)
+set_target_properties(SignalStudioFfscnConverter PROPERTIES AUTORCC ON)
+target_sources(SignalStudioFfscnConverter PRIVATE
+    tools/ffscn_converter/resources/ffscn_converter.qrc)
+ss_target_defaults(SignalStudioFfscnConverter)
+target_link_libraries(SignalStudioFfscnConverter PRIVATE SignalStudioInfrastructure
+                                                         Qt6::Widgets)
+if(WIN32)
+    enable_language(RC)
+    target_sources(SignalStudioFfscnConverter PRIVATE
+        tools/ffscn_converter/resources/ffscn_converter.rc)
+    target_include_directories(SignalStudioFfscnConverter PRIVATE
+        "${CMAKE_SOURCE_DIR}/tools/ffscn_converter/resources")
+endif()
+if(WIN32 AND SS_DEPLOY_RUNTIME)
+    get_filename_component(_ss_converter_qt_bin "${Qt6_DIR}/../../../bin" ABSOLUTE)
+    string(REGEX REPLACE ",.*$" "" _ss_converter_vs "${CMAKE_GENERATOR_INSTANCE}")
+    find_program(SS_CONVERTER_WINDEPLOYQT windeployqt
+        HINTS "${_ss_converter_qt_bin}" "${SS_QT_ROOT}/bin" NO_DEFAULT_PATH REQUIRED)
+    add_custom_command(TARGET SignalStudioFfscnConverter POST_BUILD
+        COMMAND "${CMAKE_COMMAND}"
+            "-DSS_WINDEPLOYQT=${SS_CONVERTER_WINDEPLOYQT}"
+            "-DSS_QT_BIN=${_ss_converter_qt_bin}"
+            "-DSS_EXECUTABLE=$<TARGET_FILE:SignalStudioFfscnConverter>"
+            "-DSS_CONFIGURATION=$<CONFIG>"
+            "-DSS_VS_INSTALLATION_PATH=${_ss_converter_vs}"
+            -P "${CMAKE_SOURCE_DIR}/cmake/deploy_runtime.cmake"
+        COMMENT "Deploying Qt and compiler runtime for the FFSCN converter"
+        VERBATIM
+    )
+endif()
+
+# 主程序目标同时产出 FFSCN 转换工具，避免 --target SignalStudio 只构建主程序时
+# 遗漏工具；默认 ALL 构建本来也包含该目标。
+add_dependencies(SignalStudio SignalStudioFfscnConverter)
+
+# 绿色免安装包：先构建 Release 转换工具，再运行本脚本。
+# 该目标只做打包，不改变当前构建配置。
+if(WIN32)
+    add_custom_target(package_ffscn_converter
+        COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+            -File "${CMAKE_SOURCE_DIR}/scripts/package-ffscn-converter.ps1"
+            -Configuration Release -SkipBuild
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        COMMENT "Packaging the portable FFSCN converter bundle"
+        USES_TERMINAL)
+endif()
+
 if(SS_BUILD_TESTS)
     enable_testing()
+    add_executable(SignalStudioFfscnConverterTests
+        tests/ffscn_converter_tests.cpp
+        tools/ffscn_converter/converter_window.cpp
+        tools/ffscn_converter/converter_window.h)
+    target_include_directories(SignalStudioFfscnConverterTests PRIVATE
+        "${CMAKE_SOURCE_DIR}/tools/ffscn_converter")
+    target_link_libraries(SignalStudioFfscnConverterTests PRIVATE
+        SignalStudioInfrastructure Qt6::Widgets Qt6::Test)
+    ss_target_defaults(SignalStudioFfscnConverterTests)
+    add_test(NAME signal_studio_ffscn_converter
+        COMMAND ${CMAKE_COMMAND}
+            -DSS_UI_TEST=$<TARGET_FILE:SignalStudioFfscnConverterTests>
+            -DSS_UI_LOG=${CMAKE_BINARY_DIR}/ffscn_converter_tests.log
+            -P "${CMAKE_SOURCE_DIR}/cmake/run_ui_test.cmake")
+    set_tests_properties(signal_studio_ffscn_converter PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=1.5"
+        TIMEOUT 60)
     add_executable(SignalStudioParameterInputTests tests/parameter_input_tests.cpp)
     target_link_libraries(SignalStudioParameterInputTests PRIVATE Qt6::Widgets Qt6::Test)
     ss_target_defaults(SignalStudioParameterInputTests)

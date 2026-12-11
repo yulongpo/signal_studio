@@ -233,14 +233,20 @@ def manifest_for(engine: dict, onnx: dict, profiles: list) -> dict:
     }
 
 
-def stage_package(asset_root: Path, output_bin: Path, report: dict) -> dict:
+def stage_package(asset_root: Path, output_bin: Path, report: dict,
+                  profile_id: str = "ffscn-gui-iq-v1",
+                  directory_name: str = "ffscn-gui-iq-v1") -> dict:
     if not report.get("passed"):
         raise ValueError("Staging requires successful raw-head parity probes")
     manifest_path = asset_root / "manifest.json"
     if sha256_file(manifest_path) != report["manifestSha256"]:
         raise ValueError("Verified manifest was changed after its probe")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    destination = output_bin / "detection-models/ffscn-gui-iq-v1"
+    if manifest.get("profileId") != profile_id:
+        raise ValueError(
+            f"Staged package profileId {manifest.get('profileId')} differs "
+            f"from {profile_id}")
+    destination = output_bin / "detection-models" / directory_name
     destination.mkdir(parents=True, exist_ok=True)
     engine = check_asset(asset_root, manifest["engine"])
     for source in (engine, manifest_path):
@@ -251,6 +257,7 @@ def stage_package(asset_root: Path, output_bin: Path, report: dict) -> dict:
             raise ValueError("Staged package copy differs")
         temporary.replace(target)
     return {"outputBin": str(output_bin.resolve()),
+            "packageDirectory": str(destination.resolve()),
             "manifest": str((destination / "manifest.json").resolve()),
             "manifestSha256": sha256_file(destination / "manifest.json"),
             "engineSha256": sha256_file(destination / engine.name),

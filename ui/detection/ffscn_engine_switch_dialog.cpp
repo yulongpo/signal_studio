@@ -17,6 +17,12 @@ namespace {
 QString shaText(const QString& value) {
   return value.isEmpty() ? QStringLiteral("（清单未记录）") : value;
 }
+
+QString architectureText(int downNums) {
+  if (downNums == 11) return QStringLiteral("down_nums=11");
+  if (downNums == 13) return QStringLiteral("down_nums=13");
+  return QStringLiteral("未记录（旧记录，默认 11）");
+}
 }  // namespace
 
 FfscnEngineSwitchDialog::FfscnEngineSwitchDialog(QWidget* parent,
@@ -27,7 +33,7 @@ FfscnEngineSwitchDialog::FfscnEngineSwitchDialog(QWidget* parent,
   setObjectName("ffscnEngineSwitchDialog");
   setWindowTitle("切换 FFSCN 引擎");
   setModal(true);
-  setMinimumSize(720, 460);
+  setMinimumSize(720, 480);
   buildUi();
   inputPolicy_ = new ParameterInputPolicy(this);
   refreshCurrentPackage();
@@ -47,7 +53,7 @@ void FfscnEngineSwitchDialog::buildUi() {
       "直到一次完整的新检测成功后才替换。检测进行中不能切换，"
       "正在运行的任务也不会改用新引擎。SCN 包不能从这里加载。"
       "转换窗口只把引擎写到所选输出目录，不会自动替换活动包。"
-      "FP16 以及不符合 FP32、down_nums=11 和频率长度契约的清单会被拒绝。");
+      "FP16 以及不符合 FP32、down_nums=11 或 13 和频率长度契约的清单会被拒绝。");
   help->setObjectName("ffscnSwitchHelp");
   help->setWordWrap(true);
   help->setProperty("uiRole", "help");
@@ -140,10 +146,12 @@ void FfscnEngineSwitchDialog::refreshCurrentPackage() {
   }
   if (!active.explicitSelection) {
     current_->setText("当前使用已部署目录：\n" + active.packageDirectory +
+                      "\n架构：默认 down_nums=11"
                       "\n尚未另行切换。");
     return;
   }
   current_->setText("当前活动目录：\n" + active.packageDirectory +
+                    "\n架构：" + architectureText(active.downNums) +
                     "\n引擎 SHA-256：\n" + shaText(active.engineSha256) +
                     "\n权重 SHA-256：\n" + shaText(active.checkpointSha256));
 }
@@ -173,6 +181,7 @@ void FfscnEngineSwitchDialog::inspectSelection() {
     return;
   }
   summary_->setText("可以切换。\n目录：\n" + inspected.packageDirectory +
+                    "\n架构：" + architectureText(inspected.downNums) +
                     "\n引擎 SHA-256：\n" + inspected.engineSha256 +
                     "\n权重 SHA-256：\n" + shaText(inspected.checkpointSha256) +
                     "\n下次检测将使用该包。已有检测结果不会被清除。");
@@ -209,11 +218,13 @@ bool FfscnEngineSwitchDialog::confirmAndActivate(const QString& directory,
   }
   const auto answer = QMessageBox::question(
       this, title,
-      QString("下次检测将使用：\n%1\n\n引擎 SHA-256：\n%2\n权重 SHA-256：\n%3\n\n"
+      QString("下次检测将使用：\n%1\n\n架构：%5\n引擎 SHA-256：\n%2\n"
+              "权重 SHA-256：\n%3\n\n"
               "%4已提交的检测结果会保留，直到一次完整的新检测成功后才替换。"
               "SCN 包不会改变，原来的检测包文件也不会删除。")
           .arg(inspected.packageDirectory, inspected.engineSha256,
-               shaText(inspected.checkpointSha256), detail),
+               shaText(inspected.checkpointSha256), detail,
+               architectureText(inspected.downNums)),
       QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
   if (answer != QMessageBox::Yes) return false;
   if (detectionBusy()) {
@@ -229,6 +240,7 @@ bool FfscnEngineSwitchDialog::confirmAndActivate(const QString& directory,
   activated_ = activated;
   refreshCurrentPackage();
   summary_->setText("已切换。下次检测使用：\n" + activated.packageDirectory +
+                    "\n架构：" + architectureText(activated.downNums) +
                     "\n引擎 SHA-256：\n" + activated.engineSha256 +
                     "\n权重 SHA-256：\n" + shaText(activated.checkpointSha256) +
                     "\n已有检测结果保持不变。");

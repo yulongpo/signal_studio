@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>FFSCN 引擎转换工具</title>
+  <desc>Signal spectrum converted into a TensorRT engine chip.</desc>
+  <defs>
+    <linearGradient id="frame" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#17E4EA"/>
+      <stop offset="1" stop-color="#1160F6"/>
+    </linearGradient>
+    <linearGradient id="interior" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0E3357"/>
+      <stop offset="1" stop-color="#030B18"/>
+    </linearGradient>
+    <linearGradient id="bars" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#22F0E8"/>
+      <stop offset="1" stop-color="#0A64D8"/>
+    </linearGradient>
+    <linearGradient id="arrow" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#7EE9FF"/>
+    </linearGradient>
+    <clipPath id="clip">
+      <rect x="46" y="46" width="420" height="420" rx="88"/>
+    </clipPath>
+  </defs>
+  <rect x="14" y="14" width="484" height="484" rx="116" fill="url(#frame)"/>
+  <rect x="34" y="34" width="444" height="444" rx="100" fill="url(#interior)"/>
+  <g clip-path="url(#clip)">
+    <g stroke="#5AA6DA" stroke-opacity=".14" stroke-width="2">
+      <path d="M108 46 V466 M170 46 V466 M232 46 V466 M294 46 V466 M356 46 V466 M418 46 V466"/>
+      <path d="M46 108 H466 M46 170 H466 M46 232 H466 M46 294 H466 M46 356 H466 M46 418 H466"/>
+    </g>
+    <g fill="url(#bars)">
+      <rect x="88" y="364" width="18" height="44" rx="7"/>
+      <rect x="120" y="338" width="18" height="70" rx="7"/>
+      <rect x="152" y="304" width="18" height="104" rx="7"/>
+      <rect x="184" y="258" width="18" height="150" rx="7"/>
+      <rect x="216" y="296" width="18" height="112" rx="7"/>
+      <rect x="248" y="332" width="18" height="76" rx="7"/>
+      <rect x="280" y="360" width="18" height="48" rx="7"/>
+    </g>
+  </g>
+  <rect x="344" y="168" width="108" height="176" rx="30" fill="#051426" fill-opacity=".92" stroke="#34E7FF" stroke-width="14"/>
+  <g fill="#34E7FF">
+    <rect x="452" y="201" width="22" height="10" rx="5"/>
+    <rect x="452" y="251" width="22" height="10" rx="5"/>
+    <rect x="452" y="301" width="22" height="10" rx="5"/>
+  </g>
+  <rect x="230" y="230" width="76" height="52" rx="16" fill="url(#arrow)"/>
+  <path d="M296 178 L378 256 L296 334 Z" fill="url(#arrow)"/>
+</svg>

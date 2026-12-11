@@ -85,6 +85,10 @@ void validateConfig(const DetectionSourceConfig& config,
       require(config.profileVersion == 1 && config.fftSize == 65536 &&
                   config.hopSeconds == .001,
               "ffscn-gui-iq-v1 的 FFT/hop/version 已冻结");
+    if (config.profileId == "ffscn-hy-131072-v1")
+      require(config.profileVersion == 1 && config.fftSize == 131072 &&
+                  config.hopSeconds == .001,
+              "ffscn-hy-131072-v1 的 FFT/hop/version 已冻结");
     if (scn)
       require(config.profileVersion == 1 && config.fftSize == 32768 &&
                   config.hopSeconds == .001,

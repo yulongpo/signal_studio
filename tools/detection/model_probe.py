@@ -123,11 +123,14 @@ def synthetic_tensor(device: str) -> torch.Tensor:
     return torch.from_numpy(values).to(device)
 
 
-def tensor_difference(reference: np.ndarray, actual: np.ndarray) -> dict:
+def tensor_difference(reference: np.ndarray, actual: np.ndarray,
+                      tolerance: dict | None = None) -> dict:
     if reference.shape != actual.shape:
         raise ValueError(f"Output shape mismatch: {reference.shape}, {actual.shape}")
+    limits_spec = tolerance or TOLERANCE
     difference = np.abs(reference - actual)
-    limits = TOLERANCE["atol"] + TOLERANCE["rtol"] * np.abs(reference)
+    limits = (limits_spec["atol"]
+              + limits_spec["rtol"] * np.abs(reference))
     return {
         "shape": list(actual.shape), "dtype": str(actual.dtype),
         "finite": bool(np.isfinite(actual).all()),

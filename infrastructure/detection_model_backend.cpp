@@ -132,6 +132,7 @@ bool prepareDetectionModelInput(const DetectionRequest& request,
                                 QString& error, std::uint32_t actualFrames) {
   const bool scn = request.profile.backend == DetectionBackendKind::Scn;
   if ((request.profile.id != "ffscn-gui-iq-v1" &&
+       request.profile.id != "ffscn-hy-131072-v1" &&
        request.profile.id != "scn-max-psd-v1") ||
       batch == 0 || batch > 16 || batch > request.parameters.batchSize)
     return fail(error, "Model profile or batch is unsupported");

@@ -1,9 +1,13 @@
-"""Independent epoch-1200 FFSCN graph and strictly bounded weight extraction.
+"""Independent FFSCN graph and strictly bounded weight extraction.
 
 The graph uses installed TorchVision MobileNetV3 building blocks, with strides
 confined to the frequency axis. External training modules are never imported.
 Legacy pickle class names are mapped to inert containers only to extract tensor
 state; they are not executable implementations of the external network.
+
+Defaults reproduce the frozen epoch-1200 profile (down_nums=11, 64 neck
+channels). The separate conversion tool reads a checkpoint first, detects the
+FFSCN family variant, and then constructs the matching graph explicitly.
 """
 
 from __future__ import annotations
@@ -41,16 +45,11 @@ class _LegacyContainer(nn.Module):
     """Passive deserialization target, deliberately without a forward method."""
 
 
-def checkpoint_state(path: Path,
-                     expected: nn.Module | None = None) -> dict[str, torch.Tensor]:
-    """Extract only the frozen checkpoint's state without external imports.
+STATE_WRAPPERS = ("state_dict", "model_state_dict", "model", "net", "weights")
 
-    The historical asset stores DataParallel and module instances rather than a
-    plain state dictionary. weights_only remains enabled, with a finite explicit
-    allowlist. Unknown pickle globals and mismatched asset hashes are rejected.
-    """
-    if sha256_file(path) != CHECKPOINT_SHA256:
-        raise ValueError("Checkpoint SHA-256 differs from the frozen profile")
+
+def _load_serialized(path: Path):
+    """Deserialize with weights_only and a finite allowlist of legacy classes."""
     legacy_names = (
         "lib.carrier_detection_net_1D_direct_avg.CarrierDetectionNet",
         "lib.carrier_detection_net_1D_direct_avg.DepthwiseSeparableConv",
@@ -78,18 +77,69 @@ def checkpoint_state(path: Path,
     allowed = list(standard_classes)
     allowed.extend((_LegacyContainer, name) for name in legacy_names)
     with torch.serialization.safe_globals(allowed):
-        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-    if isinstance(checkpoint, nn.DataParallel):
-        checkpoint = checkpoint.module
-    if not isinstance(checkpoint, _LegacyContainer):
-        raise ValueError("Expected the frozen legacy model container")
-    if expected is not None:
-        _validate_stored_operators(checkpoint, expected)
-    state = checkpoint.state_dict()
+        return torch.load(path, map_location="cpu", weights_only=True)
+
+
+def checkpoint_payload(
+        path: Path, expected: nn.Module | None = None, *,
+        verify_frozen: bool = True) -> tuple[dict[str, torch.Tensor], dict]:
+    """Return tensor state plus format identity without importing training code.
+
+    Supports a plain state dict, a dict wrapped under one of STATE_WRAPPERS, and
+    the historical DataParallel/module serialization. The frozen SHA-256 is only
+    required when verify_frozen is true; the conversion tool passes false after
+    recording its own identity. Legacy operator fields are still validated when
+    an expected module is supplied. Unknown pickle globals and non-tensor values
+    are always rejected.
+    """
+    resolved = Path(path)
+    digest = sha256_file(resolved)
+    if verify_frozen and digest != CHECKPOINT_SHA256:
+        raise ValueError("Checkpoint SHA-256 differs from the frozen profile")
+    checkpoint = _load_serialized(resolved)
+    wrapper = None
+    if isinstance(checkpoint, dict):
+        for key in STATE_WRAPPERS:
+            value = checkpoint.get(key)
+            if isinstance(value, dict):
+                wrapper = key
+                checkpoint = value
+                break
+        state = checkpoint
+        state_format = "wrapped-state-dict" if wrapper else "state-dict"
+    else:
+        if isinstance(checkpoint, nn.DataParallel):
+            checkpoint = checkpoint.module
+        if not isinstance(checkpoint, _LegacyContainer):
+            raise ValueError("Expected a state dict or the legacy model container")
+        if expected is not None:
+            _validate_stored_operators(checkpoint, expected)
+        state = checkpoint.state_dict()
+        state_format = "legacy-module"
+    state = dict(state)
     if not state or any(not isinstance(value, torch.Tensor)
                         for value in state.values()):
         raise ValueError("Checkpoint must contain only tensor state")
-    return dict(state)
+    stripped = all(key.startswith("module.") for key in state)
+    if stripped:
+        state = {key[len("module."):]: value for key, value in state.items()}
+    meta = {
+        "format": state_format,
+        "wrapperKey": wrapper,
+        "strippedModulePrefix": stripped,
+        "sha256": digest,
+        "bytes": resolved.stat().st_size,
+    }
+    return state, meta
+
+
+def checkpoint_state(path: Path,
+                     expected: nn.Module | None = None, *,
+                     verify_frozen: bool = True) -> dict[str, torch.Tensor]:
+    """Backward-compatible state extraction for the frozen epoch-1200 asset."""
+    state, _ = checkpoint_payload(
+        path, expected, verify_frozen=verify_frozen)
+    return state
 
 
 def _validate_stored_operators(stored: nn.Module, expected: nn.Module) -> None:
@@ -126,7 +176,7 @@ def _validate_stored_operators(stored: nn.Module, expected: nn.Module) -> None:
 
 
 class FrequencyBackbone(nn.Module):
-    """MobileNetV3 Large reduced-tail features at nine frequency scales."""
+    """MobileNetV3 Large reduced-tail features at down_nums-2 frequency scales."""
 
     def __init__(self, down_nums: int = 11):
         super().__init__()
@@ -182,13 +232,15 @@ class FrequencyBackbone(nn.Module):
 class FrequencyPyramid(nn.Module):
     """Two top-down sums with squeeze/excitation between the passes."""
 
-    def __init__(self, channels: tuple[int, ...]):
+    def __init__(self, channels: tuple[int, ...], *,
+                 neck_channels: int = 64, squeeze_channels: int = 16):
         super().__init__()
         self.latlayers = nn.ModuleList(
-            nn.Conv2d(count, 64, kernel_size=1, bias=False)
+            nn.Conv2d(count, neck_channels, kernel_size=1, bias=False)
             for count in channels)
         self.smooth_layers = nn.ModuleList(
-            SqueezeExcitation(64, 16) for _ in channels)
+            SqueezeExcitation(neck_channels, squeeze_channels)
+            for _ in channels)
 
     @staticmethod
     def _combine(levels: list[torch.Tensor]) -> list[torch.Tensor]:
@@ -219,34 +271,40 @@ class TimeMean(nn.Module):
 class SeparableHeadConvolution(nn.Module):
     """Replication padding belongs only to the detection heads."""
 
-    def __init__(self):
+    def __init__(self, channels: int = 64):
         super().__init__()
         self.depthwise = nn.Conv2d(
-            64, 64, kernel_size=3, padding=1, padding_mode="replicate",
-            groups=64, bias=False)
-        self.pointwise = nn.Conv2d(64, 64, kernel_size=1, bias=False)
+            channels, channels, kernel_size=3, padding=1,
+            padding_mode="replicate", groups=channels, bias=False)
+        self.pointwise = nn.Conv2d(channels, channels, kernel_size=1,
+                                   bias=False)
 
     def forward(self, value: torch.Tensor) -> torch.Tensor:
         return self.pointwise(self.depthwise(value))
 
 
-def _make_head() -> nn.Sequential:
+def _make_head(neck_channels: int = 64,
+               squeeze_channels: int = 16) -> nn.Sequential:
     return nn.Sequential(
-        TimeMean(), SqueezeExcitation(64, 16), SeparableHeadConvolution(),
-        nn.ReLU(), nn.Conv2d(64, 1, kernel_size=1, bias=False))
+        TimeMean(), SqueezeExcitation(neck_channels, squeeze_channels),
+        SeparableHeadConvolution(neck_channels),
+        nn.ReLU(), nn.Conv2d(neck_channels, 1, kernel_size=1, bias=False))
 
 
 class FfscnEpoch1200(nn.Module):
     """Raw hm/bw/off only; product postprocessing stays outside the graph."""
 
-    def __init__(self):
+    def __init__(self, down_nums: int = 11, *, neck_channels: int = 64,
+                 squeeze_channels: int = 16):
         super().__init__()
-        self.backbone = FrequencyBackbone()
+        self.backbone = FrequencyBackbone(down_nums)
         self.neck = nn.ModuleDict({
-            "FPN_0": FrequencyPyramid(self.backbone.out_channels)})
-        self.reg_head = _make_head()
-        self.bw_head = _make_head()
-        self.off_head = _make_head()
+            "FPN_0": FrequencyPyramid(
+                self.backbone.out_channels, neck_channels=neck_channels,
+                squeeze_channels=squeeze_channels)})
+        self.reg_head = _make_head(neck_channels, squeeze_channels)
+        self.bw_head = _make_head(neck_channels, squeeze_channels)
+        self.off_head = _make_head(neck_channels, squeeze_channels)
 
     def forward(self, spectrum: torch.Tensor) -> tuple[torch.Tensor, ...]:
         feature = self.neck["FPN_0"](self.backbone(spectrum))[0]
@@ -255,8 +313,21 @@ class FfscnEpoch1200(nn.Module):
                 torch.sigmoid(self.off_head(feature)))
 
 
-def load_model(checkpoint: Path, device: str = "cpu") -> FfscnEpoch1200:
-    """Require every state key and tensor shape to match; no partial loading."""
-    model = FfscnEpoch1200()
-    model.load_state_dict(checkpoint_state(checkpoint, model), strict=True)
+def load_model(checkpoint: Path, device: str = "cpu", *,
+               down_nums: int = 11, neck_channels: int = 64,
+               squeeze_channels: int = 16,
+               verify_frozen: bool = True) -> FfscnEpoch1200:
+    """Require every state key and tensor shape to match; no partial loading.
+
+    verify_frozen stays true by default so the production probes keep rejecting
+    weights that do not belong to the frozen epoch-1200 identity. The separate
+    conversion tool detects the architecture first and passes false while
+    recording the new checkpoint's own SHA-256.
+    """
+    model = FfscnEpoch1200(
+        down_nums, neck_channels=neck_channels,
+        squeeze_channels=squeeze_channels)
+    model.load_state_dict(
+        checkpoint_state(checkpoint, model, verify_frozen=verify_frozen),
+        strict=True)
     return model.eval().to(device)

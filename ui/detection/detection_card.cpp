@@ -681,8 +681,8 @@ void DetectionCard::setupProfile(QVBoxLayout* layout) {
   model_->setAccessibleName("检测模型");
   model_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
   model_->addItem("FFSCN GUI IQ", "ffscn-gui-iq-v1");
+  model_->addItem("FFSCN 13阶 · 131072", "ffscn-hy-131072-v1");
   model_->addItem("SCN", "scn-max-psd-v1");
-  model_->addItem("FFSCN-17 · 实验", "ffscn-17-experimental-v1");
   if (testFixturesEnabled())
     model_->addItem("系统链路夹具 · 测试 / 非模型", "pipeline-fixture-v1");
   spectrumMode_ = new QComboBox(this);

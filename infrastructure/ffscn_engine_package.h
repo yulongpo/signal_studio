@@ -7,14 +7,23 @@ namespace signalstudio {
 // The active FFSCN package is either the deployed profile directory or an
 // explicit selection recorded beside it. Selection does not delete either tree.
 struct FfscnActivePackage {
+  QString profileId;
   QString packageDirectory;
   QString manifestPath;
   QString enginePath;
   QString engineSha256;
   QString checkpointSha256;
   QString manifestSha256;
+  int downNums = 0;
   bool explicitSelection = false;
 };
+
+// The production FFSCN loader accepts the reviewed down_nums=11 profile and the
+// later down_nums=13 conversion. 0 is used for legacy records that predate the
+// architecture field.
+inline bool isSupportedFfscnDownNums(int value) {
+  return value == 11 || value == 13;
+}
 
 inline bool isLowercaseSha256(const QString& value) {
   if (value.size() != 64) return false;

@@ -187,10 +187,11 @@ const std::vector<DetectionProfile>& detectionProfiles() {
   static const std::vector<DetectionProfile> profiles{
       {"ffscn-gui-iq-v1", 1, "FFSCN GUI IQ", "主线候选 / 需资产预检",
        DetectionBackendKind::TensorRt, 65536, 10, 5, .001, false, false},
+      {"ffscn-hy-131072-v1", 1, "FFSCN 13阶 · 131072",
+       "HY 131072 / down_nums=13", DetectionBackendKind::TensorRt, 131072, 10,
+       5, .001, false, false},
       {"scn-max-psd-v1", 1, "SCN 频率谱", "频率对照", DetectionBackendKind::Scn,
        32768, 16, 5, .001, true, false},
-      {"ffscn-17-experimental-v1", 1, "FFSCN 17阶 · 10帧", "实验 / 未正式验证",
-       DetectionBackendKind::Experimental17, 131072, 10, 5, .001, false, false},
       {"pipeline-fixture-v1", 1, "系统链路夹具 · 不是真实模型", "仅工程测试",
        DetectionBackendKind::Fixture, 65536, 10, 5, .001, false, false}};
   return profiles;
@@ -371,10 +372,15 @@ DetectionValidation validateDetectionRequest(const DetectionRequest& request,
 }
 std::uint32_t detectionModelMinimumBins(const DetectionRequest& request) {
   if (request.profile.backend == DetectionBackendKind::Fixture) return 1;
-  // FFSCN GUI and SCN use down_nums=11. The separate experimental FFSCN-17
-  // architecture declares thirteen stages in its frozen model contract.
+  // The two FFSCN production profiles select their architecture explicitly:
+  // ffscn-gui-iq-v1 is down_nums=11, ffscn-hy-131072-v1 is down_nums=13. The
+  // legacy Experimental17 backend keeps its 13-stage minimum so stored
+  // experimental requests still fail their original validation.
   const auto downNums =
-      request.profile.backend == DetectionBackendKind::Experimental17 ? 13 : 11;
+      request.profile.backend == DetectionBackendKind::Experimental17 ||
+              request.profile.id == "ffscn-hy-131072-v1"
+          ? 13
+          : 11;
   return 1U << downNums;
 }
 std::uint32_t detectionModelInputBins(const DetectionRequest& request) {

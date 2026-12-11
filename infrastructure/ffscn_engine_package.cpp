@@ -25,6 +25,7 @@ constexpr auto kStaticScnSha =
 constexpr auto kRecordSchema = "signalstudio-ffscn-active-package-v1";
 constexpr auto kRecordName = "ffscn-active-package.json";
 constexpr auto kFfscnProfile = "ffscn-gui-iq-v1";
+constexpr auto kFfscnHyProfile = "ffscn-hy-131072-v1";
 constexpr auto kScnProfile = "scn-max-psd-v1";
 constexpr auto kToolSchema = "signalstudio-ffscn-engine-tool-v1";
 
@@ -62,8 +63,20 @@ bool sameShape(const QJsonArray& array, const std::array<int, 4>& shape) {
   return true;
 }
 
-QString deployedFfscnDirectory(const QString& modelRoot) {
-  return QDir(modelRoot).filePath(kFfscnProfile);
+QString deployedFfscnDirectory(const QString& modelRoot,
+                               const QString& profileId) {
+  return QDir(modelRoot).filePath(profileId);
+}
+
+bool isFfscnProfileId(const QString& profileId) {
+  return profileId == QLatin1String(kFfscnProfile) ||
+         profileId == QLatin1String(kFfscnHyProfile);
+}
+
+int ffscnDownNumsForProfile(const QString& profileId) {
+  if (profileId == QLatin1String(kFfscnProfile)) return 11;
+  if (profileId == QLatin1String(kFfscnHyProfile)) return 13;
+  return 0;
 }
 
 QJsonObject readJsonFile(const QString& path, qint64 maximum, QString& error) {
@@ -90,8 +103,8 @@ QString toolManifestReason(const QJsonObject& manifest) {
         "生产校验没有放宽精度，因此不能切换。");
   return QStringLiteral(
       "该目录只有转换工具清单 tool-manifest.json，不是可加载的 FFSCN "
-      "检测包。需要 manifest.json，并且满足 FP32、down_nums=11、"
-      "频率长度为不小于 2048 的 2 的幂，以及 TensorRT/CUDA/SM 契约。"
+      "检测包。需要 manifest.json，并且满足 FP32、down_nums=11 或 13、"
+      "频率长度为不小于 2048/4096 的 2 的幂，以及 TensorRT/CUDA/SM 契约。"
       "转换不会自动替换活动引擎。");
 }
 
@@ -113,7 +126,7 @@ bool readActiveObject(const QString& modelRoot, QJsonObject& object,
   const auto packageDirectory = object["packageDirectory"].toString();
   const QFileInfo directory(packageDirectory);
   if (!document.isObject() || object["schema"].toString() != kRecordSchema ||
-      object["profileId"].toString() != kFfscnProfile ||
+      !isFfscnProfileId(object["profileId"].toString()) ||
       !directory.exists() || !directory.isDir() ||
       directory.canonicalFilePath().isEmpty()) {
     return fail(error, "FFSCN 活动引擎记录无效或目录已不存在：" +
@@ -130,13 +143,14 @@ bool publishActiveRecord(const QString& modelRoot,
     return fail(error, "无法创建模型目录：" + modelRoot);
   const QJsonObject record{
       {"schema", kRecordSchema},
-      {"profileId", kFfscnProfile},
+      {"profileId", package.profileId},
       {"packageDirectory", package.packageDirectory},
       {"manifestPath", package.manifestPath},
       {"enginePath", package.enginePath},
       {"engineSha256", package.engineSha256},
       {"checkpointSha256", package.checkpointSha256},
-      {"manifestSha256", package.manifestSha256}};
+      {"manifestSha256", package.manifestSha256},
+      {"downNums", package.downNums}};
   const auto bytes = QJsonDocument(record).toJson(QJsonDocument::Indented);
   QSaveFile output(ffscnActivePackageRecordPath(modelRoot));
   if (!output.open(QIODevice::WriteOnly))
@@ -163,6 +177,7 @@ bool validateDetectionModelPackageDirectory(const DetectionRequest& request,
                 "FFSCN 17-order 131072-bin numerical parity is unvalidated; "
                 "this experimental profile cannot start production inference");
   if (request.profile.id != "ffscn-gui-iq-v1" &&
+      request.profile.id != "ffscn-hy-131072-v1" &&
       request.profile.id != "scn-max-psd-v1")
     return fail(error, "No production model package exists for this profile");
   const auto* registered = findDetectionProfile(request.profile.id);
@@ -208,12 +223,26 @@ bool validateDetectionModelPackageDirectory(const DetectionRequest& request,
   const bool dynamic = dynamicContract && isLowercaseSha256(checkpointSha);
   const auto declaredMin = input["minShape"].toArray();
   const auto declaredMax = input["maxShape"].toArray();
+  const int downNums = input["downNums"].toInt();
+  const int minimumBins = downNums == 11 ? 2048 : (downNums == 13 ? 4096 : 0);
+  const int expectedDown =
+      scn ? 0 : ffscnDownNumsForProfile(QString::fromStdString(request.profile.id));
+  if (dynamicContract && expectedDown == 0)
+    return fail(error, "FFSCN profile identity is not registered");
+  if (dynamicContract && minimumBins == 0)
+    return fail(error,
+                "FFSCN down_nums 只接受 11（最小 2048 频率点）或 13"
+                "（最小 4096 频率点）");
+  if (dynamicContract && downNums != expectedDown)
+    return fail(error,
+                "FFSCN 包的 down_nums 与检测方案不一致：方案 "
+                "ffscn-gui-iq-v1 要求 11，ffscn-hy-131072-v1 要求 13");
   const bool dynamicShape =
-      dynamic && declaredMin == QJsonArray{1, 1, 1, 2048} &&
-      input["downNums"] == 11 && input["frequencyPowerOfTwo"] == true &&
-      declaredMax.size() == 4 && declaredMax[0].toInt() >= 1 &&
-      declaredMax[1] == 1 && declaredMax[2].toInt() >= 1 &&
-      declaredMax[3].toInt() >= 2048;
+      dynamic && minimumBins > 0 &&
+      sameShape(declaredMin, {1, 1, 1, minimumBins}) &&
+      input["frequencyPowerOfTwo"] == true && declaredMax.size() == 4 &&
+      declaredMax[0].toInt() >= 1 && declaredMax[1] == 1 &&
+      declaredMax[2].toInt() >= 1 && declaredMax[3].toInt() >= minimumBins;
   if ((!dynamic &&
        object["schema"] != "signalstudio-detection-model-package-v1") ||
       object["profileId"] != QString::fromStdString(request.profile.id) ||
@@ -293,16 +322,19 @@ QString ffscnActivePackageRecordPath(const QString& modelRoot) {
 bool resolveDetectionPackageDirectory(const QString& modelRoot,
                                       const QString& profileId,
                                       QString& directory, QString& error) {
-  if (profileId != QLatin1String(kFfscnProfile)) {
+  if (!isFfscnProfileId(profileId)) {
     directory = QDir(modelRoot).filePath(profileId);
     error.clear();
     return true;
   }
+  const int expectedDown = ffscnDownNumsForProfile(profileId);
   QJsonObject record;
   bool present = false;
   if (!readActiveObject(modelRoot, record, present, error)) return false;
-  if (!present) {
-    directory = deployedFfscnDirectory(modelRoot);
+  const int recordDown = record["downNums"].toInt();
+  const int effectiveDown = recordDown == 0 ? 11 : recordDown;
+  if (!present || effectiveDown != expectedDown) {
+    directory = deployedFfscnDirectory(modelRoot, profileId);
     return true;
   }
   directory = QFileInfo(record["packageDirectory"].toString()).canonicalFilePath();
@@ -316,19 +348,23 @@ bool readFfscnActivePackage(const QString& modelRoot, FfscnActivePackage& active
   if (!readActiveObject(modelRoot, record, present, error)) return false;
   active = {};
   if (!present) {
+    active.profileId = QString::fromLatin1(kFfscnProfile);
     active.packageDirectory =
-        QFileInfo(deployedFfscnDirectory(modelRoot)).absoluteFilePath();
+        QFileInfo(deployedFfscnDirectory(modelRoot, active.profileId))
+            .absoluteFilePath();
     active.explicitSelection = false;
     return true;
   }
   const auto directory =
       QFileInfo(record["packageDirectory"].toString()).canonicalFilePath();
   active.packageDirectory = directory;
+  active.profileId = record["profileId"].toString();
   active.manifestPath = record["manifestPath"].toString();
   active.enginePath = record["enginePath"].toString();
   active.engineSha256 = record["engineSha256"].toString();
   active.checkpointSha256 = record["checkpointSha256"].toString();
   active.manifestSha256 = record["manifestSha256"].toString();
+  active.downNums = record["downNums"].toInt();
   active.explicitSelection = true;
   return true;
 }
@@ -362,9 +398,10 @@ bool inspectFfscnEnginePackage(const QString& packageDirectory,
   const auto profileId = manifest["profileId"].toString();
   if (profileId == QLatin1String(kScnProfile))
     return fail(error, "不能把 SCN 包切换为 FFSCN 引擎。");
-  if (profileId != QLatin1String(kFfscnProfile))
+  if (!isFfscnProfileId(profileId))
     return fail(error,
-                "该清单的 profileId 不是 ffscn-gui-iq-v1，不能作为 FFSCN 引擎。");
+                "该清单的 profileId 不是受支持的 FFSCN 方案"
+                "（ffscn-gui-iq-v1 或 ffscn-hy-131072-v1）。");
   const auto precision = manifest["precision"].toString();
   if (precision == QLatin1String("FP16"))
     return fail(error,
@@ -375,7 +412,7 @@ bool inspectFfscnEnginePackage(const QString& packageDirectory,
   const auto engineSha = manifest["engine"].toObject()["sha256"].toString();
   if (!isLowercaseSha256(engineSha))
     return fail(error, "清单中的引擎 SHA-256 无效。");
-  const auto* profile = findDetectionProfile(kFfscnProfile);
+  const auto* profile = findDetectionProfile(profileId.toStdString());
   if (!profile) return fail(error, "未注册 FFSCN 检测方案。");
   DetectionRequest request;
   request.profile = *profile;
@@ -387,12 +424,15 @@ bool inspectFfscnEnginePackage(const QString& packageDirectory,
                                               validationError))
     return fail(error, "FFSCN 包未通过生产校验：" + validationError);
   inspected = {};
+  inspected.profileId = profileId;
   inspected.packageDirectory = directory;
   inspected.manifestPath = QFileInfo(manifestPath).absoluteFilePath();
   inspected.enginePath = checked["engineAbsolutePath"].toString();
   inspected.engineSha256 = checked["loadedEngineSha256"].toString();
   inspected.checkpointSha256 = checked["loadedCheckpointSha256"].toString();
   inspected.manifestSha256 = checked["manifestSha256"].toString();
+  inspected.downNums =
+      checked["input"].toObject()["downNums"].toInt();
   inspected.explicitSelection = false;
   error.clear();
   return true;

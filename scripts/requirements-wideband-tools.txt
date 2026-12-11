@@ -1,1 +1,4 @@
 jsonschema==4.26.0
+# ONNX input path of the FFSCN converter; PyTorch/TensorRT stay external.
+onnx==1.22.0
+onnxruntime==1.31.1

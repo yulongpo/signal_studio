@@ -22,7 +22,9 @@
 
 FFSCN的profileId继续叫`ffscn-gui-iq-v1`，它是模型/权重身份，不等于manifest格式版本。原静态engine可留作历史数值回归，当前活动manifest指向动态engine；不能只看目录中是否有某个engine就判定实际使用版本。SCN的名称`scn-max-psd-v1`保留历史身份，也不限制当前/平均/最大/最小谱的选择。
 
-主FFSCN/SCN均按用户确认的11层下采样校验模型输入，频率长度为2次幂且至少2048；SCN固定32768规格通过内部适配满足，原始SCN模型图缺失，未重新导出。具体张量、动态profile与资产边界见[R2](../R2/INPUT_ADAPTATION.md)和[SCN能力](../R2/SCN_CAPABILITY.md)。兼容GPU、runtime、包hash、布局和内存仍要真实有效；模型不可用不影响历史标记、原始标签或手动记录。当前没有CPU推理后端。
+主程序另注册`ffscn-hy-131072-v1`（界面名“FFSCN 13阶 · 131072”）：固定131072 FFT、10帧、1 ms帧跳，包目录为`detection-models/ffscn-hy-131072-v1/`，`input.downNums=13`、最小频率4096。它与默认11阶方案并存；安装13阶包不覆盖`detection-models/ffscn-gui-iq-v1/`，切换只改活动记录。清单`profileId`与`downNums`必须同时匹配方案，不能互相顶替。
+
+主FFSCN默认按11层下采样校验模型输入（65536 FFT、最小2048）；用户已授权的13阶方案按131072 FFT、最小4096校验。模型频率长度为2次幂；SCN固定32768规格通过内部适配满足，原始SCN模型图缺失，未重新导出。具体张量、动态profile与资产边界见[R2](../R2/INPUT_ADAPTATION.md)和[SCN能力](../R2/SCN_CAPABILITY.md)。兼容GPU、runtime、包hash、布局和内存仍要真实有效；模型不可用不影响历史标记、原始标签或手动记录。当前没有CPU推理后端。
 
 ## 从已有冻结资产重新部署
 
