@@ -165,6 +165,44 @@ void testPaddingStatisticsAndMethods() {
     const auto windows=dpssWindows(128,3.5,6);check(windows.size()==6,"DPSS must calculate all configured tapers");
     for(std::size_t i=0;i<windows.size();++i)for(std::size_t j=0;j<windows.size();++j){double dot=0;for(int n=0;n<128;++n)dot+=windows[i][n]*windows[j][n];check(std::abs(dot-(i==j?1.0:0.0))<1e-8,"DPSS must retain orthonormal tapers");}
 }
+void testRasterReductionPreservesFrameAndBinMapping() {
+    const auto data = analyzeSpectrogram(toneSource(65536), {100, 1200}, {-24000, 24000}, 64, 3);
+    check(data->frames.size() == 3, "Raster fixture must have several actual frames");
+    check(spectrogramFrameCount(data->plan, data->providerView, 3, 1) == data->frames.size(),
+        "Cache planning must match actual frame selection");
+    check(spectrogramFrameCount(data->plan, data->providerView, 2, 1) == 2,
+        "A different effective frame count must prevent analysis reuse");
+
+    for (const auto& [width, height] : {std::pair{19, 23}, std::pair{71, 67}}) {
+        for (const auto mode : {MainMode::TimeFrequency, MainMode::Waterfall}) {
+            const auto raster = spectralRaster(*data, width, height, mode);
+            check(raster.size() == static_cast<std::size_t>(width) * height,
+                "Raster size must follow the display request");
+            const bool waterfall = mode == MainMode::Waterfall;
+            const int frequencyPixels = waterfall ? width : height;
+            const int timePixels = waterfall ? height : width;
+            for (int y = 0; y < height; ++y) {
+                for (int x = 0; x < width; ++x) {
+                    const auto time = waterfall ? y : x;
+                    const auto frequency = waterfall ? x : height - y - 1;
+                    const auto& power = data->frameAtFraction((time + .5) / timePixels)->linearPower;
+                    const auto first = static_cast<std::size_t>(frequency) * power.size() / frequencyPixels;
+                    const auto last = std::max(first + 1,
+                        static_cast<std::size_t>(frequency + 1) * power.size() / frequencyPixels);
+                    const auto peak = *std::max_element(power.begin() + first, power.begin() + last);
+                    const auto expected = 10 * std::log10(std::max(peak, 1e-20f));
+                    check(raster[static_cast<std::size_t>(y) * width + x] == expected,
+                        "Raster must retain nearest actual frame, peak frequency bin and orientation");
+                }
+            }
+        }
+    }
+    int checks = 0;
+    check(spectralRaster(*data, 19, 23, MainMode::TimeFrequency,
+              [&] { return ++checks > 2; }).empty(),
+        "A superseded raster must not return a partial image");
+}
+
 void testSourceLoading() {
     QTemporaryDir directory;check(directory.isValid(),"Loader temp directory missing");const auto path=directory.filePath("load.iq");
     QFile file(path);check(file.open(QIODevice::WriteOnly),"Could not create loader fixture");QByteArray data(4*1'048'700,0);
@@ -217,7 +255,7 @@ int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
     try {
         testDirectReference(); testZoomResolutionAndBounds(); testMappingAndLinkedFrame(); testDensityAndInvalidPlans();
-        testPaddingStatisticsAndMethods();testSourceLoading();
+        testPaddingStatisticsAndMethods(); testRasterReductionPreservesFrameAndBinMapping(); testSourceLoading();
         if (argc == 3 && QString::fromLocal8Bit(argv[1]) == "--dump-reference") dumpReference(QString::fromLocal8Bit(argv[2]));
         std::cout << "PASS zoom CZT, actual resolution, visible bounds, cancellation, integer mapping and exact linked frames\n";
     } catch (const std::exception& error) { std::cerr << "FAIL " << error.what() << '\n'; return 1; }

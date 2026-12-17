@@ -1278,10 +1278,7 @@ void MainWindow::buildWorkspace() {
           [this] { showChannelDialog(); });
   connect(annotations_, &AnnotationPanel::hoverChanged, this,
           [this](const QString& id, const QString& segment) {
-            if (auto* file = session_.activeFile())
-              if (session_.annotations().hover(*file, id.toStdString(),
-                                               segment.toStdString()))
-                refreshAnnotationHover();
+            if (main_) main_->setHoveredMark(id, segment);
           });
   resultSummary_->setParent(annotations_);
   resultSummary_->hide();
@@ -1963,6 +1960,28 @@ void MainWindow::buildWorkspace() {
       refresh();
       scheduleRightSidebarSettingsSave();
     });
+    connect(plot, &PlotWidget::viewPreviewChanged, this, [this] {
+      if (graphPreviewPending_ || destroying_) return;
+      graphPreviewPending_ = true;
+      QTimer::singleShot(0, this, [this] {
+        graphPreviewPending_ = false;
+        const auto* file = session_.activeFile();
+        if (!file || destroying_ || session_.project().narrowbandWorkspaceOpen)
+          return;
+        for (auto* chart : {navigation_, auxiliary_, main_}) chart->syncState();
+        auxStatus_->setText(auxiliary_->statusText());
+        viewData_->setText(
+            "| 视图 ΔT " +
+            coordinate(static_cast<double>(file->view.time.end - file->view.time.begin) /
+                           file->metadata.sampleRateHz, 0, true) +
+            " · ΔF " +
+            coordinate(file->view.frequency.upperHz - file->view.frequency.lowerHz,
+                       0, false));
+        updatePowerFit();
+      });
+    });
+    connect(plot, &PlotWidget::auxiliaryRangePreviewChanged, this,
+            [this] { propagateGlobalRightSidebarSettings(); });
     connect(plot, &PlotWidget::statusMessage, this, &MainWindow::log);
     connect(plot, &PlotWidget::markSelectionRequested, this,
             [this](const QString& id, Qt::KeyboardModifiers modifiers) {
@@ -2389,6 +2408,7 @@ void MainWindow::rebuildTree() {
       tree_->currentItem() ? itemKey(tree_->currentItem()) : QString{};
   for (QTreeWidgetItemIterator it(tree_); *it; ++it)
     expanded.emplace(itemKey(*it), (*it)->isExpanded());
+  treeAnnotationItems_.clear();
   tree_->clear();
   auto* root =
       new QTreeWidgetItem(tree_, {"▾ ◧ " + q(session_.project().name)});
@@ -2489,6 +2509,7 @@ void MainWindow::rebuildTree() {
         if (!include) continue;
         ++loaded;
         auto* node = new QTreeWidgetItem(group, {"▱ " + q(mark.name)});
+        treeAnnotationItems_.emplace(mark.id, node);
         node->setData(0, Qt::UserRole, "mark");
         node->setData(0, Qt::UserRole + 1, q(mark.id));
         node->setSizeHint(0, QSize(0, 31));
@@ -3221,7 +3242,27 @@ void MainWindow::refreshAnnotationHover() {
   if (destroying_) return;
   if (main_) main_->refreshAnnotationOverlay();
   if (annotations_) annotations_->refreshHover();
-  syncTreeAnnotationStyles();
+  const auto* file = session_.activeFile();
+  if (!file) return;
+  const auto previous = tree_->property("hoveredAnnotationId").toString();
+  const auto current = q(file->hoveredMarkId);
+  if (previous == current) return;
+  const QSignalBlocker blocker(tree_);
+  const auto updateItem = [&](const QString& id) {
+    const auto found = treeAnnotationItems_.find(id.toStdString());
+    if (found == treeAnnotationItems_.end()) return;
+    auto* node = found->second;
+    const auto state = node->data(0, Qt::UserRole + 3).toInt();
+    const auto hovered = id == current;
+    node->setData(0, Qt::UserRole + 3, (state & ~4) | (hovered ? 4 : 0));
+    node->setBackground(0, (state & 3) ? QBrush(QColor("#1a3f56"))
+                                      : hovered ? QBrush(QColor("#22425a"))
+                                                : QBrush{});
+    tree_->viewport()->update(tree_->visualItemRect(node));
+  };
+  updateItem(previous);
+  updateItem(current);
+  tree_->setProperty("hoveredAnnotationId", current);
 }
 
 void MainWindow::refresh() {

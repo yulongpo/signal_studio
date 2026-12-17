@@ -1059,13 +1059,24 @@ void AnnotationPanel::action(const AnnotationResult& r) {
 void AnnotationPanel::revealActive() { revealActive_ = true; }
 void AnnotationPanel::refreshHover() {
   const auto* file = session_.activeFile();
-  table_->setProperty("hoveredAnnotationId",
-                      file ? q(file->hoveredMarkId) : QString{});
-  if (model_->rowCount())
-    emit model_->dataChanged(model_->index(0, 0),
-                             model_->index(model_->rowCount() - 1, 10),
+  const auto previous = table_->property("hoveredAnnotationId").toString();
+  const auto current = file ? q(file->hoveredMarkId) : QString{};
+  if (previous == current) return;
+  table_->setProperty("hoveredAnnotationId", current);
+  const auto updateRow = [&](const QString& id) {
+    if (id.isEmpty()) return;
+    const auto target = id.toStdString();
+    const auto& rows = model_->rows;
+    const auto row = std::find_if(rows.begin(), rows.end(),
+                                  [&](const auto* value) { return value->id == target; });
+    if (row == rows.end()) return;
+    const auto index = static_cast<int>(row - rows.begin());
+    emit model_->dataChanged(model_->index(index, 0),
+                             model_->index(index, model_->columnCount() - 1),
                              {Qt::BackgroundRole, Qt::UserRole + 1});
-  table_->viewport()->update();
+  };
+  updateRow(previous);
+  updateRow(current);
 }
 void AnnotationPanel::chooseRow(const QModelIndex& index,
                                 Qt::KeyboardModifiers modifiers, bool toggle) {

@@ -5,12 +5,14 @@
 #include <QStringList>
 #include <array>
 #include <map>
+#include <unordered_map>
 #include <unordered_set>
 #include <thread>
 
 #include "application/session.h"
 
 class QTreeWidget;
+class QTreeWidgetItem;
 class QComboBox;
 class QDoubleSpinBox;
 class QLabel;
@@ -211,6 +213,8 @@ class MainWindow : public QMainWindow {
   bool detectionAssetsInUse() const;
   static constexpr std::size_t kTreeAnnotationBatchSize = 40;
   QString treeAnnotationContext_;
+  std::unordered_map<std::string, QTreeWidgetItem*> treeAnnotationItems_;
+  bool graphPreviewPending_ = false;
   std::array<std::size_t, 3> treeAnnotationLimits_{kTreeAnnotationBatchSize,
                                                    kTreeAnnotationBatchSize,
                                                    kTreeAnnotationBatchSize};

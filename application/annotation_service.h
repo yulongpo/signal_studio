@@ -165,6 +165,8 @@ class AnnotationService {
   // cleanup still runs when no persisted selection field would change.
   AnnotationResult reconcileSelection(FileState&);
   bool hover(FileState&, std::string id = {}, std::string segmentId = {});
+  std::uint64_t presentationRevision() const { return presentationRevision_; }
+  std::uint64_t selectionRevision() const { return selectionRevision_; }
   AnnotationResult bindChannelSource(FileState&, Channel&,
                                      const std::string& annotationId,
                                      const std::string& segmentId) const;
@@ -237,6 +239,8 @@ class AnnotationService {
   };
   std::unordered_map<std::string, History> histories_;
   std::uint64_t nextIdentifier_ = 1;
+  std::uint64_t presentationRevision_ = 0;
+  std::uint64_t selectionRevision_ = 0;
   std::function<bool(std::string&)> writeGuard_;
   std::function<void()> wrote_;
   bool suppressWrote_ = false;

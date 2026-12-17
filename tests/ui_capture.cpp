@@ -43,12 +43,14 @@
 #include <QScreen>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QSettings>
 #include <QStyle>
 #include <QStyleOptionButton>
 #include <QTableView>
 #include <QTableWidget>
 #include <QTemporaryDir>
 #include <QTextStream>
+#include <QThread>
 #include <QTimer>
 #include <QToolButton>
 #include <QTreeWidget>
@@ -966,6 +968,7 @@ void diagnoseMainHover(Capture& capture, QPoint target,
 #include "tests/linked_cursor_capture.h"
 #include "tests/spectral_loading_capture.h"
 #include "tests/wideband_detection_capture.h"
+#include "tests/spectral_performance_capture.h"
 #include "tests/narrowband_analysis_capture.h"
 
 // This runner reuses the actual-source and monitor helpers above.
@@ -992,6 +995,12 @@ int main(int argc, char* argv[]) {
   QApplication app(argc, argv);
   QApplication::setApplicationName("SignalStudioNativeCapture");
   const auto arguments = app.arguments();
+  if (arguments.size() >= 4 && arguments.at(1) == "--spectral-performance")
+    return runSpectralPerformanceCapture(arguments.at(2), arguments.at(3),
+        arguments.contains("--software-renderer"), arguments.contains("--diagnostic-screen"),
+        qEnvironmentVariableIntValue("SS_SPECTRAL_PERF_SAMPLES") > 0
+          ? qEnvironmentVariableIntValue("SS_SPECTRAL_PERF_SAMPLES") : 100,
+        arguments.contains("--capture-mark-pixels"));
   if (arguments.size() >= 3 && arguments.at(1) == "--ux-r5")
     return runUxR5Capture(arguments.at(2), arguments.contains("--software-renderer"));
   if (arguments.size() >= 3 && arguments.at(1) == "--ux-r5-menus")

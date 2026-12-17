@@ -17,6 +17,7 @@
 #include <QPainterPath>
 #include <QPointer>
 #include <QResizeEvent>
+#include <QRegion>
 #include <QScopeGuard>
 #include <QToolTip>
 #include <QWheelEvent>
@@ -27,12 +28,16 @@
 #include <cmath>
 #include <condition_variable>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <mutex>
+#include <numeric>
 #include <numbers>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 
+#include "application/detection_result_service.h"
 #include "infrastructure/int16_iq_file.h"
 #include "infrastructure/spectral_analysis.h"
 #include "ui/charts/accelerated_surface.h"
@@ -237,21 +242,43 @@ QString sourceFingerprint(const FileMetadata& metadata) {
          QString::number(metadata.availability.generation);
 }
 
+static int demoFrameCount(const SpectralAnalysisPlan& plan, TimeRange view, int limit) {
+  if (!plan.valid || view.end <= view.begin) return 0;
+  const auto span = view.end - view.begin;
+  const auto remaining = span > plan.inputSamples ? span - plan.inputSamples : 0;
+  const auto hop = std::max<std::uint64_t>(
+      1, static_cast<std::uint64_t>(plan.inputSamples * (1 - plan.parameters.overlap)));
+  return static_cast<int>(std::min<std::uint64_t>(1 + remaining / hop,
+      std::min(limit, std::max(1, 8'000'000 / plan.analysisSamples))));
+}
+
+static bool matchesSpectralView(const SpectrogramData& data, const FileState& file) {
+  const auto offset = analysisFrequencyOffset(file.metadata);
+  return data.sourceView == file.view.time &&
+         data.plan.frequencies == FrequencyRange{file.view.frequency.lowerHz - offset,
+                                                file.view.frequency.upperHz - offset} &&
+         data.plan.points == file.display.stftSize &&
+         data.plan.parameters == file.display.spectrogram.parameters;
+}
+
 struct HeatmapPayload {
-  QString key, fingerprint;
+  QString key, contextKey, analysisKey, fingerprint;
   FileMetadata metadata;
   ViewRange view;
   MainMode mode = MainMode::TimeFrequency;
   QSize pixels;
   quint64 generation = 0;
+  quint64 projectGeneration = 0;
   int fftSize = 2048;
-  bool preview = false;
+  bool reusedAnalysis = false;
   SpectrogramSettings settings;
   std::vector<float> power;
-  std::shared_ptr<SpectrogramData> spectrum;
+  std::shared_ptr<const SpectrogramData> spectrum;
   QString error;
   std::size_t sourcePoints = 0;
-  double elapsedMs = 0;
+  double elapsedMs = 0, analysisMs = 0, rasterMs = 0;
+
+  int frameLimit() const { return mode == MainMode::Waterfall ? pixels.height() : pixels.width(); }
 };
 
 struct CurvePayload {
@@ -322,7 +349,7 @@ class HeatmapWorker {
       const auto cancel = [this, generation = job->generation] {
         return stop_ || generation != latest_;
       };
-      if (!metadata.demo) {
+      if (!job->spectrum && !metadata.demo) {
         Int16IqFile iq;
         QString error;
         if (!iq.open(metadata, error))
@@ -335,12 +362,12 @@ class HeatmapWorker {
               source, view.time,
               {view.frequency.lowerHz - analysisFrequencyOffset(metadata),
                view.frequency.upperHz - analysisFrequencyOffset(metadata)},
-              job->fftSize, job->mode == MainMode::Waterfall ? height : width,
+               job->fftSize, job->frameLimit(),
               job->settings, 1, cancel);
         }
-      } else {
-        job->spectrum = std::make_shared<SpectrogramData>();
-        auto& data = *job->spectrum;
+      } else if (!job->spectrum) {
+        auto demo = std::make_shared<SpectrogramData>();
+        auto& data = *demo;
         data.plan = makeSpectralAnalysisPlan(
             metadata.sampleRateHz,
             {view.frequency.lowerHz - metadata.centerFrequencyHz,
@@ -349,18 +376,11 @@ class HeatmapWorker {
         data.providerView = data.sourceView = view.time;
         if (!data.plan.valid)
           data.error = data.plan.reason;
-        else {
+        else if (view.time.end > view.time.begin) {
           const auto span = view.time.end - view.time.begin;
           const auto remaining =
               span > data.plan.inputSamples ? span - data.plan.inputSamples : 0;
-          const auto hop = std::max<std::uint64_t>(
-              1, static_cast<std::uint64_t>(
-                     data.plan.inputSamples *
-                     (1 - job->settings.parameters.overlap)));
-          const int count = static_cast<int>(std::min<std::uint64_t>(
-              1 + remaining / hop,
-              std::min(job->mode == MainMode::Waterfall ? height : width,
-                       std::max(1, 8'000'000 / data.plan.analysisSamples))));
+          const int count = demoFrameCount(data.plan, view.time, job->frameLimit());
           for (int index = 0; index < count && !cancel(); ++index) {
             const auto start = view.time.begin +
                                (count == 1 ? remaining / 2
@@ -412,10 +432,13 @@ class HeatmapWorker {
             data.frames.push_back(std::move(frame));
           }
         }
+        job->spectrum = std::move(demo);
       }
+      job->analysisMs = job->reusedAnalysis ? 0.0 : timer.nsecsElapsed() / 1e6;
+      const auto rasterStart = timer.nsecsElapsed();
       if (job->spectrum) {
         job->error = QString::fromStdString(job->spectrum->error);
-        job->power = spectralRaster(*job->spectrum, width, height, job->mode);
+        job->power = spectralRaster(*job->spectrum, width, height, job->mode, cancel);
         job->sourcePoints = job->spectrum->frames.size() * job->fftSize;
         if (metadata.demo)
           for (auto& value : job->power) value = (value + 140) / 140;
@@ -423,6 +446,7 @@ class HeatmapWorker {
       if (job->power.empty())
         job->power.assign(static_cast<std::size_t>(width) * height,
                           metadata.demo ? 0.f : -200.f);
+      job->rasterMs = (timer.nsecsElapsed() - rasterStart) / 1e6;
       if (cancel()) {
         ++discarded_;
         working_ = false;
@@ -473,6 +497,7 @@ class CurveWorker {
     latest_ = request.generation;
     {
       std::lock_guard lock(mutex_);
+      if (pending_) ++discarded_;
       pending_ = std::move(request);
     }
     changed_.notify_one();
@@ -480,11 +505,20 @@ class CurveWorker {
   void cancel(quint64 generation) {
     latest_ = generation;
     std::lock_guard lock(mutex_);
+    if (pending_) ++discarded_;
     pending_.reset();
   }
   quint64 discarded() const { return discarded_.load(); }
+  quint64 psdAnalysisCount() const { return psdAnalyses_.load(); }
+  quint64 psdCacheHitCount() const { return psdCacheHits_.load(); }
 
  private:
+  struct CachedPsd {
+    QString key;
+    std::shared_ptr<const SpectralFrame> frame;
+    std::vector<float> samples;
+  };
+
   void run() {
     for (;;) {
       Request request;
@@ -500,14 +534,34 @@ class CurveWorker {
       auto result = std::make_shared<CurvePayload>();
       result->key = request.key;
       result->generation = request.generation;
+      const auto cancelled = [this, generation = request.generation] {
+        return stop_ || generation != latest_;
+      };
+      if (cancelled()) {
+        ++discarded_;
+        continue;
+      }
+      if (request.psd) {
+        const auto cached = std::find_if(psdCache_.begin(), psdCache_.end(),
+            [&](const auto& item) { return item.key == request.key; });
+        if (cached != psdCache_.end()) {
+          result->average = cached->frame;
+          result->samples = cached->samples;
+          std::rotate(psdCache_.begin(), cached, std::next(cached));
+          if (!cancelled()) {
+            ++psdCacheHits_;
+            result->elapsedMs = timer.nsecsElapsed() / 1e6;
+            callback_(std::move(result));
+          } else
+            ++discarded_;
+          continue;
+        }
+      }
       Int16IqFile iq;
       QString error;
       if (!iq.open(request.metadata, error)) {
         result->error = error;
       } else {
-        const auto cancelled = [this, generation = request.generation] {
-          return stop_ || generation != latest_;
-        };
         iq.limitTo(availableSamples(request.metadata));
         bool ok = false;
         if (request.psd) {
@@ -519,6 +573,7 @@ class CurveWorker {
               request.frequency.upperHz -
                   analysisFrequencyOffset(request.metadata)};
           std::string message;
+          ++psdAnalyses_;
           result->average =
               analyzeSpectrum(source, request.time, band, request.fftSize,
                               request.settings, message, cancelled);
@@ -538,9 +593,14 @@ class CurveWorker {
           result->error = QStringLiteral("IQ 曲线计算失败");
         }
       }
-      if (stop_ || request.generation != latest_) {
+      if (cancelled()) {
         ++discarded_;
         continue;
+      }
+      if (result->average) {
+        psdCache_.push_front({request.key, result->average, result->samples});
+        // Eight maximum-N PSDs occupy about 4 MiB, including the dB arrays.
+        if (psdCache_.size() > 8) psdCache_.pop_back();
       }
       result->elapsedMs = timer.nsecsElapsed() / 1e6;
       callback_(std::move(result));
@@ -549,10 +609,126 @@ class CurveWorker {
   Callback callback_;
   std::atomic<bool> stop_ = false;
   std::atomic<quint64> latest_ = 0, discarded_ = 0;
+  std::atomic<quint64> psdAnalyses_ = 0, psdCacheHits_ = 0;
   std::mutex mutex_;
   std::condition_variable changed_;
   std::optional<Request> pending_;
+  std::deque<CachedPsd> psdCache_;
   std::thread thread_;
+};
+
+struct PlotWidget::MarkOverlayIndex {
+  struct Entry {
+    MarkPiece piece;
+    ViewRange range;
+  };
+  struct Node {
+    ViewRange bounds;
+    std::size_t begin = 0, end = 0, left = 0, right = 0;
+  };
+  struct Key {
+    std::uint64_t project = 0, presentation = 0;
+    std::string fileId;
+    std::uint32_t channel = 0;
+    const Annotation* marks = nullptr;
+    std::size_t count = 0;
+    const AnnotationSourceSet* sources = nullptr;
+    std::size_t sourceCount = 0;
+    std::array<bool, 3> layers{};
+    bool suppressed = false, usesSlots = false;
+    std::string committedRun;
+    bool operator==(const Key&) const = default;
+  };
+  Key key;
+  std::vector<Entry> entries;
+  std::vector<Node> nodes;
+  std::unordered_map<std::string, std::size_t> byId;
+  mutable std::optional<ViewRange> visibleRange;
+  mutable std::vector<MarkPiece> visiblePieces;
+  mutable std::uint64_t selectionRevision = 0;
+  mutable const std::string* selection = nullptr;
+  mutable std::size_t selectionCount = 0;
+  mutable std::unordered_set<std::string> selectedIds;
+
+  static bool intersects(const ViewRange& left, const ViewRange& right) {
+    return left.time.begin <= right.time.end && left.time.end >= right.time.begin &&
+           left.frequency.lowerHz <= right.frequency.upperHz &&
+           left.frequency.upperHz >= right.frequency.lowerHz;
+  }
+
+  std::size_t build(std::size_t begin, std::size_t end, bool splitTime) {
+    auto bounds = entries[begin].range;
+    for (auto i = begin + 1; i < end; ++i) {
+      const auto& range = entries[i].range;
+      bounds.time.begin = std::min(bounds.time.begin, range.time.begin);
+      bounds.time.end = std::max(bounds.time.end, range.time.end);
+      bounds.frequency.lowerHz =
+          std::min(bounds.frequency.lowerHz, range.frequency.lowerHz);
+      bounds.frequency.upperHz =
+          std::max(bounds.frequency.upperHz, range.frequency.upperHz);
+    }
+    const auto node = nodes.size();
+    nodes.push_back({bounds, begin, end});
+    constexpr std::size_t leafSize = 16;
+    if (end - begin <= leafSize) return node;
+    const auto middle = std::midpoint(begin, end);
+    std::nth_element(entries.begin() + begin, entries.begin() + middle,
+                     entries.begin() + end, [splitTime](const Entry& a, const Entry& b) {
+      if (splitTime) {
+        return std::midpoint(a.range.time.begin, a.range.time.end) <
+               std::midpoint(b.range.time.begin, b.range.time.end);
+      }
+      return std::midpoint(a.range.frequency.lowerHz, a.range.frequency.upperHz) <
+             std::midpoint(b.range.frequency.lowerHz, b.range.frequency.upperHz);
+    });
+    const auto left = build(begin, middle, !splitTime);
+    const auto right = build(middle, end, !splitTime);
+    nodes[node].left = left;
+    nodes[node].right = right;
+    return node;
+  }
+
+  void collect(std::size_t i, const ViewRange& query,
+               std::vector<MarkPiece>& result) const {
+    const auto& node = nodes[i];
+    if (!intersects(node.bounds, query)) return;
+    if (node.left) {
+      collect(node.left, query, result);
+      collect(node.right, query, result);
+      return;
+    }
+    for (auto entry = node.begin; entry < node.end; ++entry)
+      if (intersects(entries[entry].range, query))
+        result.push_back(entries[entry].piece);
+  }
+
+  std::vector<MarkPiece> query(const ViewRange& range) const {
+    std::vector<MarkPiece> result;
+    if (!nodes.empty()) collect(0, range, result);
+    return result;
+  }
+
+  const std::vector<MarkPiece>& visible(const ViewRange& range) const {
+    if (visibleRange != range) {
+      visiblePieces = query(range);
+      std::sort(visiblePieces.begin(), visiblePieces.end());
+      visibleRange = range;
+    }
+    return visiblePieces;
+  }
+
+  const std::unordered_set<std::string>& selected(const FileState& file,
+                                                  std::uint64_t revision) const {
+    if (selectionRevision != revision || selection != file.selectedMarkIds.data() ||
+        selectionCount != file.selectedMarkIds.size()) {
+      selectionRevision = revision;
+      selection = file.selectedMarkIds.data();
+      selectionCount = file.selectedMarkIds.size();
+      selectedIds.clear();
+      selectedIds.insert(file.selectedMarkIds.begin(), file.selectedMarkIds.end());
+    }
+    return selectedIds;
+  }
 };
 
 struct PlotWidget::AxisLayoutCache {
@@ -785,6 +961,7 @@ PlotWidget::PlotWidget(Session& session, Kind kind, QWidget* parent)
   renderSettleTimer_.setInterval(60);
   connect(&renderSettleTimer_, &QTimer::timeout, this, [this] {
     preview_ = false;
+    if (kind_ == Kind::Auxiliary) updateCurve();
     repaintChart();
   });
   if (kind_ == Kind::Main)
@@ -819,9 +996,12 @@ PlotWidget::PlotWidget(Session& session, Kind kind, QWidget* parent)
     surface_->setGeometry(rect());
     surface_->setPainter(
         [this](QPainter& painter) { paintScene(painter, true); });
+    if (kind_ == Kind::Main)
+      surface_->setInteractionPainter(
+          [this](QPainter& painter) { return drawHoveredAnnotation(painter); });
     if (kind_ != Kind::Navigation)
-      surface_->setInversePainter(
-          [this](QPainter& painter) { drawCursors(painter, true); });
+      surface_->setInverseRegionPainter(
+          [this](QPainter& painter) { return drawCursors(painter, true); });
     connect(surface_, &AcceleratedSurface::backendReady, this,
             [this](const QString& backend) { emit backendChanged(backend); });
     connect(surface_, &AcceleratedSurface::backendFailed, this,
@@ -866,7 +1046,7 @@ void PlotWidget::repaintChart() {
     const auto revision =
         heatmap_.isNull()
             ? QStringLiteral("empty/") + QString::fromStdString(displayedFile_)
-            : powerKey_ + QLatin1Char('/') + colorKey_;
+            : QStringLiteral("heatmap/") + QString::number(colorTransformGenerations_);
     surface_->setHeatmap(heatmap_, target, revision, palette);
     surface_->setHeatmapSourceRect(source);
     surface_->invalidateOverlay();
@@ -960,10 +1140,33 @@ std::optional<ViewRange> PlotWidget::detectionRoiRange(
     return std::nullopt;
   return range;
 }
+static QRectF projectMark(const ViewRange& range, const ViewRange& view,
+                          const QRectF& plot, bool waterfall) {
+  const auto timeFraction = [&](SampleIndex sample) {
+    const double delta = sample >= view.time.begin
+        ? static_cast<double>(sample - view.time.begin)
+        : -static_cast<double>(view.time.begin - sample);
+    return delta / static_cast<double>(view.time.end - view.time.begin);
+  };
+  const auto frequencyFraction = [&](double frequency) {
+    return (frequency - view.frequency.lowerHz) /
+           (view.frequency.upperHz - view.frequency.lowerHz);
+  };
+  const auto project = [&](SampleIndex sample, double frequency) {
+    const auto t = timeFraction(sample);
+    const auto f = frequencyFraction(frequency);
+    return waterfall ? QPointF(plot.left() + plot.width() * f, plot.top() + plot.height() * t)
+                     : QPointF(plot.left() + plot.width() * t, plot.bottom() - plot.height() * f);
+  };
+  return QRectF(project(range.time.begin, range.frequency.lowerHz),
+                project(range.time.end, range.frequency.upperHz)).normalized();
+}
 QRectF PlotWidget::markRect(const ViewRange& range) const {
-  return QRectF(toPixel(range.time.begin, range.frequency.lowerHz),
-                toPixel(range.time.end, range.frequency.upperHz))
-      .normalized();
+  const auto* file = session_.activeFile();
+  if (!file) return {};
+  const auto view = kind_ == Kind::Navigation ? fullRange(file->metadata) : file->view;
+  return projectMark(range, view, plotRect(),
+                     kind_ == Kind::Main && file->display.mainMode == MainMode::Waterfall);
 }
 QRectF PlotWidget::navigationWindow() const {
   const auto* file = session_.activeFile();
@@ -1053,15 +1256,24 @@ void PlotWidget::setCursorCoordinates(SampleIndex sample, double frequency) {
   if (cursorSample_ == sample && cursorFrequency_ == frequency) return;
   cursorSample_ = sample;
   cursorFrequency_ = frequency;
-  repaintChart();
+  refreshCursorOverlay();
+}
+void PlotWidget::refreshCursorOverlay() {
+  if (surface_ && !softwareFallback_)
+    surface_->invalidateCursorOverlay();
+  else
+    QWidget::update();
 }
 void PlotWidget::setHoveredMark(const QString& id, const QString& segmentId) {
-  if (auto* file = session_.activeFile())
-    if (session_.annotations().hover(*file, id.toStdString(),
-                                     segmentId.toStdString())) {
-      refreshAnnotationOverlay();
-      emit annotationHoverChanged();
-    }
+  auto* file = session_.activeFile();
+  if (!file) return;
+  auto mark = id.toStdString();
+  auto segment = segmentId.toStdString();
+  if (file->hoveredMarkId == mark && file->hoveredSegmentId == segment) return;
+  if (!session_.annotations().hover(*file, std::move(mark), std::move(segment)))
+    return;
+  refreshAnnotationOverlay();
+  emit annotationHoverChanged();
 }
 void PlotWidget::setFormalDetectionSuppressed(bool suppressed) {
   if (formalDetectionSuppressed_ == suppressed) return;
@@ -1074,6 +1286,54 @@ bool PlotWidget::showsMark(const FileState& file, const Annotation& mark) const 
   if (formalDetectionSuppressed_ && mark.sourceKind == AnnotationSource::Algorithm)
     return false;
   return annotationVisible(file, mark);
+}
+
+const PlotWidget::MarkOverlayIndex& PlotWidget::markOverlayIndex(
+    const FileState& file) const {
+  const auto channel = file.metadata.sampleFormat.selectedChannel;
+  const auto* slot = currentDetectionSlot(file, channel);
+  MarkOverlayIndex::Key key{
+      session_.projectGeneration(), session_.annotations().presentationRevision(),
+      file.metadata.id, channel, file.marks.data(), file.marks.size(),
+      file.sourceSets.data(), file.sourceSets.size(), file.annotationLayers,
+      formalDetectionSuppressed_ || (slot && slot->suppressFormalResults),
+      file.currentDetectionSlots.has_value(),
+      slot ? slot->committedRunId : std::string{}};
+  if (markOverlayIndex_ && markOverlayIndex_->key == key)
+    return *markOverlayIndex_;
+
+  auto index = std::make_unique<MarkOverlayIndex>();
+  index->key = std::move(key);
+  index->byId.reserve(file.marks.size());
+  for (std::size_t ordinal = 0; ordinal < file.marks.size(); ++ordinal) {
+    const auto& mark = file.marks[ordinal];
+    index->byId.emplace(mark.id, ordinal);
+    if (!showsMark(file, mark)) continue;
+    const auto add = [&](std::size_t segment, const ViewRange& range) {
+      if (range.time.begin < range.time.end &&
+          std::isfinite(range.frequency.lowerHz) &&
+          std::isfinite(range.frequency.upperHz) &&
+          range.frequency.lowerHz < range.frequency.upperHz)
+        index->entries.push_back({{ordinal, segment}, range});
+    };
+    if (mark.segments.empty()) {
+      if (mark.observation) add(0, *mark.observation);
+      continue;
+    }
+    for (std::size_t segment = 0; segment < mark.segments.size(); ++segment)
+      add(segment, mark.segments[segment].range);
+  }
+  if (!index->entries.empty()) index->build(0, index->entries.size(), true);
+  markOverlayIndex_ = std::move(index);
+  return *markOverlayIndex_;
+}
+
+const Annotation* PlotWidget::overlayMark(const FileState& file,
+                                          const std::string& id) const {
+  if (id.empty()) return nullptr;
+  const auto& index = markOverlayIndex(file).byId;
+  const auto found = index.find(id);
+  return found == index.end() ? nullptr : &file.marks[found->second];
 }
 void PlotWidget::setDetectionPreview(std::vector<ChartPreviewTrack> tracks,
                                      std::uint64_t dropped) {
@@ -1120,7 +1380,53 @@ void PlotWidget::refreshAnnotationOverlay() {
   setProperty(
       "hoveredAnnotationSegmentId",
       file ? QString::fromStdString(file->hoveredSegmentId) : QString{});
-  repaintChart();
+  if (surface_ && !softwareFallback_) surface_->invalidateInteractionOverlay();
+  else QWidget::update();
+}
+
+QRegion PlotWidget::drawHoveredAnnotation(QPainter& painter) {
+  const auto* file = session_.activeFile();
+  if (!file || kind_ != Kind::Main || creating_ || detectionRoi_ ||
+      file->hoveredMarkId.empty())
+    return {};
+  const auto* mark = overlayMark(*file, file->hoveredMarkId);
+  if (!mark || !showsMark(*file, *mark)) return {};
+  const auto plot = plotRect();
+  QRegion painted;
+  painter.save();
+  painter.setClipRect(plot);
+  painter.setRenderHint(QPainter::Antialiasing, false);
+  painter.setBrush(Qt::NoBrush);
+  const auto outline = [&](const ViewRange& range) {
+    if (rangeOutsideView(range, file->view)) return;
+    const auto box = markRect(range);
+    if (box.isEmpty() || !box.intersects(plot)) return;
+    for (const int width : {10, 6}) {
+      painter.setPen(QPen(QColor(230, 251, 255, width == 10 ? 12 : 24), width));
+      painter.drawRect(box);
+    }
+    painter.setPen(QPen(QColor("#c4f7ff"), 1, Qt::DotLine));
+    painter.drawRect(box.adjusted(2, 2, -2, -2));
+    const auto bounds = box.adjusted(-8, -8, 8, 8).intersected(plot);
+    // Only the perimeter is drawn. Decompose it into strips so a long
+    // observation window does not trigger an upload of its entire interior.
+    const auto add = [&](QRectF strip) {
+      painted += strip.intersected(bounds).toAlignedRect();
+    };
+    add(QRectF(box.left() - 8, box.top() - 8, box.width() + 16, 18));
+    add(QRectF(box.left() - 8, box.bottom() - 10, box.width() + 16, 18));
+    add(QRectF(box.left() - 8, box.top() - 8, 18, box.height() + 16));
+    add(QRectF(box.right() - 10, box.top() - 8, 18, box.height() + 16));
+  };
+  if (mark->segments.empty()) {
+    if (mark->observation) outline(*mark->observation);
+  } else if (file->hoveredSegmentId.empty()) {
+    for (const auto& segment : mark->segments) outline(segment.range);
+  } else if (const auto* segment = findSegment(*mark, file->hoveredSegmentId)) {
+    outline(segment->range);
+  }
+  painter.restore();
+  return painted;
 }
 void PlotWidget::setCreating(bool enabled) {
   cancelGesture();
@@ -1323,36 +1629,47 @@ void PlotWidget::updateHeatmap() {
   requestedHeatSize_ = pixels;
   const auto& view = file->view;
   const auto fingerprint = sourceFingerprint(file->metadata);
-  const QString key = QString::fromStdString(file->metadata.id) +
-                      QString("/%1/%2/%3/%4/%5/%6/%7/%8/%9/%10/%11/%12/%13")
-                          .arg(file->metadata.demoSeed)
-                          .arg(static_cast<int>(file->display.mainMode))
-                          .arg(view.time.begin)
-                          .arg(view.time.end)
-                          .arg(view.frequency.lowerHz, 0, 'g', 17)
-                          .arg(view.frequency.upperHz, 0, 'g', 17)
-                          .arg(pixels.width())
-                          .arg(pixels.height())
-                          .arg(file->metadata.sampleRateHz, 0, 'g', 17)
-                          .arg(file->metadata.centerFrequencyHz, 0, 'g', 17)
-                          .arg(availableSamples(file->metadata))
-                          .arg(file->metadata.path.c_str())
-                          .arg(file->display.stftSize) +
-                      "/" + fingerprint + "/project" +
-                      QString::number(session_.projectGeneration()) +
-                      QString::fromStdString(spectralParameterKey(
-                          file->display.spectrogram.parameters));
+  const auto contextKey = QString::fromStdString(file->metadata.id) +
+      QString("/%1/%2/%3/%4/%5/%6/%7/%8")
+          .arg(file->metadata.demoSeed)
+          .arg(file->metadata.sampleRateHz, 0, 'g', 17)
+          .arg(file->metadata.centerFrequencyHz, 0, 'g', 17)
+          .arg(availableSamples(file->metadata))
+          .arg(file->metadata.path.c_str())
+          .arg(file->display.stftSize)
+          .arg(fingerprint)
+          .arg(session_.projectGeneration()) +
+      QString::fromStdString(spectralParameterKey(file->display.spectrogram.parameters));
+  const auto analysisKey = contextKey + QString("/%1/%2/%3/%4")
+      .arg(view.time.begin).arg(view.time.end)
+      .arg(view.frequency.lowerHz, 0, 'g', 17)
+      .arg(view.frequency.upperHz, 0, 'g', 17);
+  const auto mode = file->display.mainMode;
+  const auto key = analysisKey + QString("/%1/%2/%3")
+      .arg(static_cast<int>(mode)).arg(pixels.width()).arg(pixels.height());
   if (key != requestedPowerKey_) {
     requestedPowerKey_ = key;
     ++renderGeneration_;
     ++heatmapRequestGeneration_;
     if (worker_) worker_->cancel(heatmapRequestGeneration_);
+    if (const auto spectrum = session_.spectrogram(file->metadata.id);
+        spectrum && !matchesSpectralView(*spectrum, *file))
+      session_.installSpectrogram(file->metadata.id, {});
+    if (renderedPower_ && renderedPower_->contextKey != contextKey) {
+      renderedPower_.reset();
+      heatmap_ = {};
+      powerKey_.clear();
+      colorKey_.clear();
+      session_.installSpectrogram(file->metadata.id, {});
+    }
     const auto cached =
         std::find_if(powerCache_.begin(), powerCache_.end(),
                      [&](const auto& item) { return item->key == key; });
     if (cached != powerCache_.end()) {
       ++heatmapCacheHits_;
       renderedPower_ = *cached;
+      powerCache_.erase(cached);
+      powerCache_.push_front(renderedPower_);
       powerKey_ = key;
       heatSize_ = pixels;
       colorKey_.clear();
@@ -1361,67 +1678,57 @@ void PlotWidget::updateHeatmap() {
       if (session_.spectrogram(file->metadata.id) != renderedPower_->spectrum) {
         session_.installSpectrogram(file->metadata.id,
                                     renderedPower_->spectrum);
-        QTimer::singleShot(0, this, [this] { emit stateChanged(); });
+        QTimer::singleShot(0, this, [this] { emit viewPreviewChanged(); });
       }
-    } else {
+    } else if (!preview_ || file->metadata.demo || !renderedPower_ ||
+               renderedPower_->mode != mode || !renderedPower_->spectrum ||
+               renderedPower_->spectrum->frames.empty() ||
+               rangeOutsideView(renderedPower_->view, view)) {
       auto request = std::make_shared<HeatmapPayload>();
       request->key = key;
+      request->contextKey = contextKey;
+      request->analysisKey = analysisKey;
       request->fingerprint = fingerprint;
       request->metadata = file->metadata;
       request->view = view;
-      request->mode = file->display.mainMode;
+      request->mode = mode;
       request->pixels = pixels;
       request->generation = heatmapRequestGeneration_;
-      request->preview = preview_;
+      request->projectGeneration = session_.projectGeneration();
       request->fftSize = file->display.stftSize;
       request->settings = file->display.spectrogram;
-      // Rebuild the raster from retained frames so time-to-frame mapping
-      // stays exact while frequency bins use peak-preserving display LOD.
-      const auto source = std::find_if(
-          powerCache_.begin(), powerCache_.end(), [&](const auto& item) {
-            return item->fingerprint == fingerprint && item->view == view &&
-                   item->metadata.id == file->metadata.id &&
-                   item->mode == file->display.mainMode &&
-                   item->metadata.sampleRateHz == file->metadata.sampleRateHz &&
-                   item->metadata.centerFrequencyHz ==
-                       file->metadata.centerFrequencyHz &&
-                   availableSamples(item->metadata) ==
-                       availableSamples(file->metadata) &&
-                   item->metadata.demoSeed == file->metadata.demoSeed &&
-                   item->metadata.path == file->metadata.path &&
-                   item->fftSize == file->display.stftSize &&
-                   item->pixels.width() >= pixels.width() &&
-                   item->pixels.height() >= pixels.height();
-          });
+      // Size and orientation affect the raster. They affect analysis only
+      // when the effective frame count changes for this exact time grid.
+      const auto source = std::find_if(powerCache_.begin(), powerCache_.end(),
+          [&](const auto& item) {
+        if (item->analysisKey != analysisKey || !item->spectrum ||
+            item->spectrum->frames.empty())
+          return false;
+        const auto& plan = item->spectrum->plan;
+        const auto count = file->metadata.demo
+            ? static_cast<std::uint64_t>(demoFrameCount(plan, view.time, request->frameLimit()))
+            : spectrogramFrameCount(plan, view.time, request->frameLimit(), 1);
+        return item->spectrum->frames.size() == count;
+      });
       if (source != powerCache_.end()) {
-        QElapsedTimer timer;
-        timer.start();
-        request->power = spectralRaster(*(*source)->spectrum, pixels.width(),
-                                        pixels.height(), request->mode);
-        if (file->metadata.demo)
-          for (auto& value : request->power) value = (value + 140) / 140;
         request->spectrum = (*source)->spectrum;
-        request->sourcePoints = (*source)->sourcePoints;
-        request->elapsedMs = timer.nsecsElapsed() / 1e6;
-        ++matrixReductions_;
-        acceptHeatmap(std::move(request));
-      } else {
+        request->reusedAnalysis = true;
+      } else
         ++powerGenerations_;
-        worker_->submit(std::move(request));
-      }
+      worker_->submit(std::move(request));
     }
   }
   if (!renderedPower_) return;
-  const QString colors = QString("%1/%2/%3")
-                             .arg(static_cast<int>(file->display.palette))
+  if (powerKey_ == requestedPowerKey_) acceptedPreview_ = preview_;
+  const QString levels = QString("%1/%2")
                              .arg(file->display.dynamicRangeDb, 0, 'g', 17)
                              .arg(file->display.referenceLevelDb, 0, 'g', 17);
-  if (colors == colorKey_) return;
+  if (levels == colorKey_) return;
+  QImage image(heatSize_, QImage::Format_Indexed8);
+  if (image.isNull()) return;
   ++colorTransformGenerations_;
-  colorKey_ = colors;
-  heatmap_ = QImage(heatSize_, QImage::Format_Indexed8);
-  const auto table = chart_palette::colorTable(file->display.palette);
-  heatmap_.setColorTable(table);
+  colorKey_ = levels;
+  heatmap_ = std::move(image);
   for (int y = 0; y < heatSize_.height(); ++y) {
     auto* row = heatmap_.scanLine(y);
     for (int x = 0; x < heatSize_.width(); ++x) {
@@ -1434,15 +1741,29 @@ void PlotWidget::updateHeatmap() {
                                : (power - (file->display.referenceLevelDb -
                                            file->display.dynamicRangeDb)) /
                                      file->display.dynamicRangeDb;
-      row[x] =
-          static_cast<uchar>(std::lround(std::clamp(level, 0.0, 1.0) * 255));
+      row[x] = std::isnan(level)
+                   ? 0
+                   : static_cast<uchar>(
+                         std::lround(std::clamp(level, 0.0, 1.0) * 255));
     }
   }
 }
 void PlotWidget::acceptHeatmap(std::shared_ptr<HeatmapPayload> result) {
+  const auto* file = session_.activeFile();
   if (result->generation != heatmapRequestGeneration_ ||
-      result->key != requestedPowerKey_) {
+      result->key != requestedPowerKey_ || !file ||
+      result->projectGeneration != session_.projectGeneration() ||
+      result->metadata.id != file->metadata.id || result->view != file->view ||
+      result->mode != file->display.mainMode ||
+      result->fftSize != file->display.stftSize ||
+      result->settings != file->display.spectrogram ||
+      availableSamples(result->metadata) != availableSamples(file->metadata)) {
     ++staleResults_;
+    return;
+  }
+  if (result->fingerprint != sourceFingerprint(file->metadata)) {
+    ++staleResults_;
+    repaintChart();
     return;
   }
   renderedPower_ = result;
@@ -1452,21 +1773,26 @@ void PlotWidget::acceptHeatmap(std::shared_ptr<HeatmapPayload> result) {
   committedGeneration_ = renderGeneration_;
   acceptedPreview_ = preview_;
   const auto context = result->metadata.id;
-  session_.installSpectrogram(context, result->spectrum);
-  powerCache_.push_front(std::move(result));
-  std::size_t bytes = 0;
-  for (const auto& item : powerCache_)
-    bytes += item->power.size() * sizeof(float) +
-             (item->spectrum ? item->spectrum->bytes() : 0);
+  if (session_.spectrogram(context) != result->spectrum)
+    session_.installSpectrogram(context, result->spectrum);
+  if (result->reusedAnalysis) ++matrixReductions_;
+  if (result->spectrum && !result->spectrum->frames.empty())
+    powerCache_.push_front(std::move(result));
+  const auto retainedBytes = [&] {
+    std::unordered_set<const SpectrogramData*> analyses;
+    std::size_t bytes = 0;
+    for (const auto& item : powerCache_) {
+      bytes += item->power.size() * sizeof(float);
+      if (item->spectrum && analyses.insert(item->spectrum.get()).second)
+        bytes += item->spectrum->bytes();
+    }
+    return bytes;
+  };
   while (powerCache_.size() > 1 &&
-         (powerCache_.size() > 4 || bytes > 64U * 1024U * 1024U)) {
-    const auto& item = powerCache_.back();
-    bytes -= item->power.size() * sizeof(float) +
-             (item->spectrum ? item->spectrum->bytes() : 0);
+         (powerCache_.size() > 4 || retainedBytes() > 64U * 1024U * 1024U))
     powerCache_.pop_back();
-  }
   repaintChart();
-  emit stateChanged();
+  emit viewPreviewChanged();
 }
 std::pair<QRectF, QRectF> PlotWidget::heatmapPlacement() const {
   const auto* file = session_.activeFile();
@@ -1503,13 +1829,10 @@ QString PlotWidget::renderQuality() const {
 std::shared_ptr<const SpectrogramData> PlotWidget::currentSpectrogram() const {
   const auto* file = session_.activeFile();
   if (!file || !renderedPower_ || powerKey_ != requestedPowerKey_ ||
+      renderedPower_->projectGeneration != session_.projectGeneration() ||
+      renderedPower_->metadata.id != file->metadata.id ||
       !renderedPower_->spectrum || renderedPower_->spectrum->frames.empty() ||
-      renderedPower_->spectrum->sourceView != file->view.time ||
-      renderedPower_->spectrum->plan.frequencies !=
-          FrequencyRange{file->view.frequency.lowerHz -
-                             analysisFrequencyOffset(file->metadata),
-                         file->view.frequency.upperHz -
-                             analysisFrequencyOffset(file->metadata)})
+      !matchesSpectralView(*renderedPower_->spectrum, *file))
     return {};
   return renderedPower_->spectrum;
 }
@@ -1520,7 +1843,8 @@ std::shared_ptr<const SpectralFrame> PlotWidget::currentPowerFrame() const {
     return {};
   if (session_.linkedCursor(file->metadata.id).framePsd) {
     const auto spectrum = session_.spectrogram(file->metadata.id);
-    const auto* frame = session_.selectedSpectralFrame(file->metadata.id);
+    const auto* frame = spectrum && matchesSpectralView(*spectrum, *file)
+        ? session_.selectedSpectralFrame(file->metadata.id) : nullptr;
     return spectrum && frame
                ? std::shared_ptr<const SpectralFrame>(spectrum, frame)
                : nullptr;
@@ -1563,6 +1887,8 @@ QJsonObject PlotWidget::renderStatistics() const {
       {"drawnPoints", static_cast<qint64>(drawnPointCount())},
       {"sourcePoints", static_cast<qint64>(sourcePointCount())},
       {"powerGenerations", static_cast<qint64>(powerGenerations_)},
+      {"psdAnalyses", static_cast<qint64>(curveWorker_ ? curveWorker_->psdAnalysisCount() : 0)},
+      {"psdAnalysisCacheHits", static_cast<qint64>(curveWorker_ ? curveWorker_->psdCacheHitCount() : 0)},
       {"colorTransformGenerations",
        static_cast<qint64>(colorTransformGenerations_)},
       {"curveSourceGenerations", static_cast<qint64>(curveGenerations_)},
@@ -1581,6 +1907,7 @@ QJsonObject PlotWidget::renderStatistics() const {
                                   ? "QRhi dynamic vertex buffer"
                                   : "QPainter::drawLines software fallback")},
       {"curveReductions", static_cast<qint64>(curveReductions_)},
+      {"gpuChartGeometryBuilds", static_cast<qint64>(gpuChartGeometryBuilds_)},
       {"curveCacheHits", static_cast<qint64>(curveCacheHits_)},
       {"heatmapCacheHits", static_cast<qint64>(heatmapCacheHits_)},
       {"staleDrops", static_cast<qint64>(staleResults_ +
@@ -1590,7 +1917,16 @@ QJsonObject PlotWidget::renderStatistics() const {
       {"heatmapWidth", heatSize_.width()},
       {"heatmapHeight", heatSize_.height()},
       {"lastMatrixMs", renderedPower_ ? renderedPower_->elapsedMs : 0.0},
+      {"lastStftAnalysisMs", renderedPower_ ? renderedPower_->analysisMs : 0.0},
+      {"lastSpectralRasterMs", renderedPower_ ? renderedPower_->rasterMs : 0.0},
       {"textureUploads", static_cast<qint64>(textureUploadCount())},
+      {"heatmapTextureFormat", surface_ && !softwareFallback_
+                                   ? surface_->heatmapTextureFormat()
+                                   : QString{}},
+      {"heatmapUploadBytes",
+       static_cast<qint64>(surface_ ? surface_->heatmapUploadBytes() : 0)},
+      {"lastHeatmapUploadBytes",
+       static_cast<qint64>(surface_ ? surface_->lastHeatmapUploadBytes() : 0)},
       {"overlayUploads",
        static_cast<qint64>(surface_ ? surface_->overlayUploadCount() : 0)},
       {"inverseCursorDrawCalls",
@@ -1604,6 +1940,8 @@ QJsonObject PlotWidget::renderStatistics() const {
        static_cast<qint64>(surface_ && !softwareFallback_
                                ? surface_->chartVertexUploadCount()
                                : 0)},
+      {"gpuVertexUploadBytes",
+       static_cast<qint64>(surface_ ? surface_->chartVertexUploadBytes() : 0)},
       {"gpuChartDrawCalls",
        static_cast<qint64>(surface_ && !softwareFallback_
                                ? surface_->chartDrawCallCount()
@@ -1696,8 +2034,10 @@ void PlotWidget::updateCurve() {
   const bool exactSampleView =
       !psd && !file->metadata.demo && visibleSamples <= pointDisplayLimit;
   const auto& cursorState = session_.linkedCursor(file->metadata.id);
+  const auto pinnedSpectrum = psd && cursorState.framePsd
+      ? session_.spectrogram(file->metadata.id) : nullptr;
   const auto* pinnedFrame =
-      psd && cursorState.framePsd
+      pinnedSpectrum && matchesSpectralView(*pinnedSpectrum, *file)
           ? session_.selectedSpectralFrame(file->metadata.id)
           : nullptr;
   const int dense =
@@ -1725,7 +2065,7 @@ void PlotWidget::updateCurve() {
           .arg(psd ? file->display.psdSize : 0)
           .arg(file->display.psdFromSelection) +
       QString("/%1/frame%2/%3/%4")
-          .arg(static_cast<int>(file->display.waveformMode))
+          .arg(psd ? 0 : static_cast<int>(file->display.waveformMode))
           .arg(cursorState.framePsd)
           .arg(pinnedFrame ? pinnedFrame->id : 0)
           .arg(pinnedFrame ? reinterpret_cast<quintptr>(pinnedFrame) : 0) +
@@ -1735,7 +2075,7 @@ void PlotWidget::updateCurve() {
                  spectralParameterKey(file->display.psd.parameters)) +
                  QString::number(static_cast<int>(file->display.psd.statistic))
            : QString{});
-  if (curveSourceKey_ != sourceKey) {
+  if (curveSourceKey_ != sourceKey || (curveDeferred_ && !preview_)) {
     if (curveWorker_) curveWorker_->cancel(++curveRequestGeneration_);
     curveSourceKey_ = sourceKey;
     ++curveGenerations_;
@@ -1748,17 +2088,17 @@ void PlotWidget::updateCurve() {
     curveReductionKey_.clear();
     curvePending_ = false;
     curveCompleted_ = false;
+    curveDeferred_ = false;
     curveError_.clear();
+    averagePower_.reset();
+    if (psd && !file->metadata.demo && !cursorState.framePsd && preview_) {
+      curveDeferred_ = curvePending_ = true;
+      return;
+    }
     if (psd && cursorState.framePsd) {
       ++curveRequestGeneration_;
       curveCompleted_ = true;
-      const auto spectrum = session_.spectrogram(file->metadata.id);
-      if (pinnedFrame && spectrum && spectrum->sourceView == view.time &&
-          spectrum->plan.frequencies ==
-              FrequencyRange{view.frequency.lowerHz -
-                                 analysisFrequencyOffset(file->metadata),
-                             view.frequency.upperHz -
-                                 analysisFrequencyOffset(file->metadata)})
+      if (pinnedFrame)
         curveSource_ = spectrumDb(*pinnedFrame);
       else
         curveError_ = "驻留帧不在当前可见范围或正在更新";
@@ -1887,6 +2227,7 @@ void PlotWidget::updateCurve() {
                          .arg(plot.top());
   if (curvePathKey_ != pathKey) {
     curvePathKey_ = pathKey;
+    ++curveGeometryRevision_;
     curvePath_ = {};
     curveSegments_.clear();
     curveSegments_.reserve(curveTrace_.empty() ? 0 : curveTrace_.size() - 1);
@@ -1931,7 +2272,7 @@ void PlotWidget::acceptCurve(std::shared_ptr<CurvePayload> result) {
   ++curveGenerations_;
   ++renderGeneration_;
   repaintChart();
-  emit stateChanged();
+  emit viewPreviewChanged();
 }
 
 void PlotWidget::acceptNavigationCurve(std::shared_ptr<CurvePayload> result) {
@@ -1981,7 +2322,7 @@ void PlotWidget::pinAt(QPointF point) {
   }
   std::uint64_t frameId = 0;
   if (kind_ == Kind::Main) {
-    const auto clickSpectrum = session_.spectrogram(file->metadata.id);
+    const auto clickSpectrum = currentSpectrogram();
     const auto fraction = file->display.mainMode == MainMode::Waterfall
                               ? (point.y() - plot.top()) / plot.height()
                               : (point.x() - plot.left()) / plot.width();
@@ -2023,14 +2364,14 @@ void PlotWidget::expandAnalysisTime() {
   session_.setView(view);
   emit stateChanged();
 }
-void PlotWidget::drawCursors(QPainter& painter, bool inverseMask) {
+QRegion PlotWidget::drawCursors(QPainter& painter, bool inverseMask) {
   if (!inverseMask) {
     cursor_overlay::paintInverseOverlay(
         painter, rect(), [this](QPainter& mask) { drawCursors(mask, true); });
-    return;
+    return {};
   }
   const auto* file = session_.activeFile();
-  if (!file || kind_ == Kind::Navigation) return;
+  if (!file || kind_ == Kind::Navigation) return {};
   const auto plot = plotRect();
   const auto& view = file->view;
   const auto& pinned = session_.linkedCursor(file->metadata.id);
@@ -2042,6 +2383,7 @@ void PlotWidget::drawCursors(QPainter& painter, bool inverseMask) {
   setProperty("pinnedFrequencyHz", pinned.frequencyHz);
   setProperty("framePsd", pinned.framePsd);
   cursor_overlay::Layout pinLayout;
+  QRegion painted;
   const auto render = [&](QPointF position, bool isPinned) {
     SampleIndex sample = view.time.begin;
     double frequency = 0;
@@ -2066,15 +2408,9 @@ void PlotWidget::drawCursors(QPainter& painter, bool inverseMask) {
              "\nf = " +
              coordinateText(true, displayFrequency,
                             view.frequency.upperHz - view.frequency.lowerHz);
-      const auto spectrum = session_.spectrogram(file->metadata.id);
+      const auto spectrum = currentSpectrogram();
       const auto* frame =
-          spectrum && spectrum->sourceView == view.time &&
-                  spectrum->plan.frequencies ==
-                      FrequencyRange{
-                          view.frequency.lowerHz -
-                              analysisFrequencyOffset(file->metadata),
-                          view.frequency.upperHz -
-                              analysisFrequencyOffset(file->metadata)}
+          spectrum
               ? (isPinned
                      ? session_.selectedSpectralFrame(file->metadata.id)
                      : spectrum->frameAtFraction(
@@ -2157,6 +2493,14 @@ void PlotWidget::drawCursors(QPainter& painter, bool inverseMask) {
     const auto layout = cursor_overlay::draw(
         painter, plot, position, kind_ == Kind::Main, readout, isPinned,
         isPinned ? std::vector<QRectF>{} : pinLayout.rectangles(), inverseMask);
+    const auto addPaintedArea = [&](const QRectF& area) {
+      if (!area.isEmpty())
+        painted += area.adjusted(-2, -2, 2, 2).intersected(plot).toAlignedRect();
+    };
+    addPaintedArea({position.x() - 1, plot.top(), 2, plot.height()});
+    if (kind_ == Kind::Main)
+      addPaintedArea({plot.left(), position.y() - 1, plot.width(), 2});
+    for (const auto& label : layout.rectangles()) addPaintedArea(label);
     const QString prefix = isPinned ? "pinned" : "cursor";
     setProperty((prefix + "Readout").toUtf8(), text);
     setProperty((prefix + "ReadoutRect").toUtf8(), layout.bounds());
@@ -2203,6 +2547,7 @@ void PlotWidget::drawCursors(QPainter& painter, bool inverseMask) {
     setProperty("cursorReadout", QString{});
     setProperty("cursorReadoutRect", QRectF{});
   }
+  return painted;
 }
 
 void PlotWidget::paintEvent(QPaintEvent*) {
@@ -2212,6 +2557,8 @@ void PlotWidget::paintEvent(QPaintEvent*) {
   paintScene(painter, false);
 }
 void PlotWidget::paintScene(QPainter& painter, bool accelerated) {
+  if (accelerated && kind_ == Kind::Main)
+    surface_->setMarkBoxes({}, {});
   painter.setRenderHint(QPainter::Antialiasing);
   painter.setRenderHint(QPainter::SmoothPixmapTransform);
   auto* file = session_.activeFile();
@@ -2281,6 +2628,7 @@ void PlotWidget::paintScene(QPainter& painter, bool accelerated) {
                                    .arg(file->navigationEnvelope.size());
     if (navigationKey_ != navigationKey) {
       navigationKey_ = navigationKey;
+      ++curveGeometryRevision_;
       ++curveGenerations_;
       ++renderGeneration_;
       if (!file->metadata.demo && !file->navigationEnvelope.empty()) {
@@ -2342,7 +2690,10 @@ void PlotWidget::paintScene(QPainter& painter, bool accelerated) {
       committedGeneration_ = renderGeneration_;
     } else
       ++curveCacheHits_;
-    if (accelerated && surface_ && !softwareFallback_) {
+    const auto revision = QStringLiteral("wide-navigation/") +
+                          QString::number(curveGeometryRevision_);
+    const bool gpu = accelerated && surface_ && !softwareFallback_;
+    if (gpu && !surface_->chartGeometryMatches(revision, plot)) {
       std::vector<AcceleratedSurface::ChartVertex> vertices;
       std::vector<AcceleratedSurface::ChartDrawCall> draws;
       const QColor color("#4fb4e1");
@@ -2363,10 +2714,10 @@ void PlotWidget::paintScene(QPainter& painter, bool accelerated) {
         draws.push_back({AcceleratedSurface::ChartDrawCall::Topology::LineStrip,
                          first, static_cast<quint32>(vertices.size() - first)});
       }
-      surface_->setChartGeometry(
-          std::move(vertices), std::move(draws),
-          QStringLiteral("wide-navigation/") + navigationKey_, plot);
-    } else {
+      ++gpuChartGeometryBuilds_;
+      surface_->setChartGeometry(std::move(vertices), std::move(draws),
+                                 revision, plot);
+    } else if (!gpu) {
       painter.setPen(QPen(QColor("#4fb4e1"), 1));
       for (const auto& segments : navigationSegments_)
         if (!segments.empty())
@@ -2397,12 +2748,15 @@ void PlotWidget::paintScene(QPainter& painter, bool accelerated) {
   if (kind_ == Kind::Main && !accelerated) {
     updateHeatmap();
     const auto [target, source] = heatmapPlacement();
-    if (!target.isEmpty())
+    if (!target.isEmpty()) {
+      const auto palette = chart_palette::colorTable(file->display.palette);
+      if (heatmap_.colorTable() != palette) heatmap_.setColorTable(palette);
       painter.drawImage(
           target, heatmap_,
           QRectF(source.x() * heatmap_.width(), source.y() * heatmap_.height(),
                  source.width() * heatmap_.width(),
                  source.height() * heatmap_.height()));
+    }
   }
   if (file->display.grid) {
     painter.setPen(QPen(
@@ -2429,7 +2783,10 @@ void PlotWidget::paintScene(QPainter& painter, bool accelerated) {
         file->display.waveformMode == WaveformMode::I   ? QColor("#51d7c5")
         : file->display.waveformMode == WaveformMode::Q ? QColor("#f1aa63")
                                                         : QColor("#51d7c5");
-    if (accelerated && surface_ && !softwareFallback_) {
+    const auto revision = QStringLiteral("wide-auxiliary/") +
+                          QString::number(curveGeometryRevision_);
+    const bool gpu = accelerated && surface_ && !softwareFallback_;
+    if (gpu && !surface_->chartGeometryMatches(revision, plot)) {
       std::vector<AcceleratedSurface::ChartVertex> vertices;
       std::vector<AcceleratedSurface::ChartDrawCall> draws;
       const QColor color = psd ? QColor("#5abffa") : waveformColor;
@@ -2473,10 +2830,10 @@ void PlotWidget::paintScene(QPainter& painter, bool accelerated) {
         draws.push_back({AcceleratedSurface::ChartDrawCall::Topology::Triangles,
                          first, static_cast<quint32>(vertices.size() - first)});
       }
-      surface_->setChartGeometry(
-          std::move(vertices), std::move(draws),
-          QStringLiteral("wide-auxiliary/") + curvePathKey_, plot);
-    } else {
+      ++gpuChartGeometryBuilds_;
+      surface_->setChartGeometry(std::move(vertices), std::move(draws),
+                                 revision, plot);
+    } else if (!gpu) {
       painter.setPen(QPen(psd ? QColor("#5abffa") : waveformColor, 1.5));
       if (!curveSegments_.empty())
         painter.drawLines(curveSegments_.data(),
@@ -2627,8 +2984,9 @@ void PlotWidget::paintScene(QPainter& painter, bool accelerated) {
   // Segment bodies only. Axes, hover chrome, and dashed previews keep their
   // own pens; this hint is restored before those later draws.
   painter.setRenderHint(QPainter::Antialiasing, false);
-  const std::unordered_set<std::string> selectedIds(
-      file->selectedMarkIds.begin(), file->selectedMarkIds.end());
+  const auto& annotationIndex = markOverlayIndex(*file);
+  const auto& selectedIds = annotationIndex.selected(
+      *file, session_.annotations().selectionRevision());
   int handleCount = 0;
   std::vector<QRectF> batchedRects;
   QPen batchedPen;
@@ -2658,12 +3016,61 @@ void PlotWidget::paintScene(QPainter& painter, bool accelerated) {
     }
     batchedRects.push_back(rect);
   };
-  for (const auto& mark : file->marks) {
-    if (!showsMark(*file, mark)) continue;
+  const auto& visible = annotationIndex.visible(view);
+  std::vector<MarkPiece> editedVisible;
+  if (gesture_ && gesture_->tool == Tool::MarkEdit &&
+      !rangeOutsideView(gesture_->draft, view)) {
+    const auto* mark = overlayMark(*file, gesture_->markId);
+    if (mark && showsMark(*file, *mark)) {
+      const auto* segment = findSegment(*mark, gesture_->editContext.segmentId);
+      if (segment || (mark->segments.empty() && mark->observation)) {
+        const MarkPiece edited{static_cast<std::size_t>(mark - file->marks.data()),
+                               segment ? static_cast<std::size_t>(segment - mark->segments.data()) : 0};
+        const auto position = std::lower_bound(visible.begin(), visible.end(), edited);
+        if (position == visible.end() || *position != edited) {
+          editedVisible = visible;
+          editedVisible.insert(editedVisible.begin() + (position - visible.begin()), edited);
+        }
+      }
+    }
+  }
+  const auto& pieces = editedVisible.empty() ? visible : editedVisible;
+  // Only batch homogeneous presentation. Editable selections, observation
+  // captions and temporary geometry retain their normal QPainter stacking.
+  constexpr std::size_t minimumGpuMarkBatch = 512;
+  const bool batchOnGpu = accelerated && pieces.size() >= minimumGpuMarkBatch &&
+                          selectedIds.empty() && file->activeMarkId.empty() &&
+                          detectionPreview_.empty() && !detectionRoi_ && !creating_ &&
+                          (!gesture_ || gesture_->tool == Tool::PanTime ||
+                           gesture_->tool == Tool::PanFrequency) &&
+                          std::none_of(pieces.begin(), pieces.end(), [&](const auto& piece) {
+                            return file->marks[piece.mark].segments.empty();
+                          }) && surface_->canBatchMarkBoxes();
+  std::vector<AcceleratedSurface::MarkBox> gpuBoxes;
+  if (batchOnGpu) gpuBoxes.reserve(pieces.size());
+  const QString observationCaption = QStringLiteral("时间未定位 / 观察窗口");
+  const QFontMetricsF captionMetrics(painter.font());
+  const auto captionRegion = [&](const QRectF& box) {
+    const auto inner = box.adjusted(5, 5, -5, -5).intersected(plot);
+    const auto width = std::ceil(captionMetrics.horizontalAdvance(observationCaption)) + 2;
+    const auto height = std::ceil(captionMetrics.height()) + 2;
+    return inner.width() >= width && inner.height() >= height
+               ? QRectF(inner.topLeft(), QSizeF(width, height)).toAlignedRect()
+               : QRect{};
+  };
+  QRegion occupiedCaptions;
+  if (const auto* active = overlayMark(*file, file->activeMarkId);
+      active && showsMark(*file, *active) && active->segments.empty() &&
+      active->observation)
+    occupiedCaptions += captionRegion(markRect(*active->observation));
+  for (auto piece = pieces.begin(); piece != pieces.end();) {
+    const auto ordinal = piece->mark;
+    const auto& mark = file->marks[ordinal];
     const bool selected = selectedIds.contains(mark.id);
     const bool current = file->activeMarkId == mark.id;
     const bool objectHovered =
-        file->hoveredMarkId == mark.id && !creating_ && !detectionRoi_;
+        !accelerated && file->hoveredMarkId == mark.id &&
+        !creating_ && !detectionRoi_;
     const QColor sourceColor =
         mark.sourceKind == AnnotationSource::ImportedLabel ? QColor("#65d2bd")
         : mark.sourceKind == AnnotationSource::Manual      ? QColor("#edc56d")
@@ -2673,8 +3080,8 @@ void PlotWidget::paintScene(QPainter& painter, bool accelerated) {
     QPen plainPen(sourceColor, selected ? 2 : 1);
     if (!selected) plainPen.setDashPattern({5, 3});
     const QBrush plainBrush(plainFill);
-    for (std::size_t index = 0;
-         index < std::max<std::size_t>(1, mark.segments.size()); ++index) {
+    while (piece != pieces.end() && piece->mark == ordinal) {
+      const auto index = piece++->segment;
       const auto* segment =
           mark.segments.empty() ? nullptr : &mark.segments[index];
       if (!segment && !mark.observation) continue;
@@ -2691,9 +3098,16 @@ void PlotWidget::paintScene(QPainter& painter, bool accelerated) {
       if (rangeOutsideView(range, view)) continue;
       const bool currentSegment =
           current && (!segment || segment->id == file->activeSegmentId);
-      const auto box = markRect(range);
+      const auto box = projectMark(range, view, plot,
+                                   file->display.mainMode == MainMode::Waterfall);
       if (box.isEmpty() || !box.intersects(plot)) continue;
       ++visibleAnnotationRects_;
+      if (batchOnGpu) {
+        gpuBoxes.push_back({float(box.x()), float(box.y()), float(box.width()),
+                            float(box.height()), float(sourceColor.redF()),
+                            float(sourceColor.greenF()), float(sourceColor.blueF())});
+        continue;
+      }
       const bool decorated = hovered || currentSegment || !segment;
       if (!decorated) {
         addBatchedRect(plainPen, plainBrush, box);
@@ -2718,9 +3132,14 @@ void PlotWidget::paintScene(QPainter& painter, bool accelerated) {
       addBatchedRect(sourcePen, sourceBrush, box);
       flushBatchedRects();
       if (!segment) {
-        painter.setPen(sourcePen);
-        painter.drawText(box.adjusted(5, 5, -5, -5),
-                         Qt::AlignTop | Qt::AlignLeft, "时间未定位 / 观察窗口");
+        const auto caption = captionRegion(box);
+        if (!caption.isEmpty() &&
+            (current || hovered || !occupiedCaptions.intersects(caption))) {
+          occupiedCaptions += caption;
+          painter.setPen(sourcePen);
+          painter.drawText(caption, Qt::AlignTop | Qt::AlignLeft,
+                           observationCaption);
+        }
       }
       // Neutral outlines communicate state while the inner source stroke keeps
       // the three provenance colors visible in every selection state.
@@ -2753,6 +3172,7 @@ void PlotWidget::paintScene(QPainter& painter, bool accelerated) {
     }
   }
   flushBatchedRects();
+  if (batchOnGpu) surface_->setMarkBoxes(std::move(gpuBoxes), plot);
   painter.setRenderHint(QPainter::Antialiasing, true);
   setProperty("annotationHandleCount", handleCount);
   setProperty("activeAnnotationId", QString::fromStdString(file->activeMarkId));
@@ -2858,25 +3278,55 @@ void PlotWidget::paintScene(QPainter& painter, bool accelerated) {
 std::vector<PlotWidget::Hit> PlotWidget::markChoicesAt(QPointF point) const {
   std::vector<Hit> hits;
   const auto* file = session_.activeFile();
-  if (!file || creating_ || detectionRoi_ || kind_ != Kind::Main ||
-      zoneAt(point) != Zone::Plot)
-    return hits;
-  for (auto it = file->marks.rbegin(); it != file->marks.rend(); ++it) {
-    if (!showsMark(*file, *it)) continue;
-    for (const auto& s : it->segments)
-      if (markRect(s.range).intersected(plotRect()).contains(point))
-        hits.push_back({it->id, 0, false, s.id});
-    if (it->segments.empty() && it->observation &&
-        markRect(*it->observation).intersected(plotRect()).contains(point))
-      hits.push_back({it->id, 0, false, {}});
-  }
+  if (!file) return hits;
+  const auto pieces = pointMarkPieces(*file, point);
+  hits.reserve(pieces.size());
+  for (const auto piece : pieces) hits.push_back(pieceHit(*file, piece));
   return hits;
 }
+
+std::vector<PlotWidget::MarkPiece> PlotWidget::pointMarkPieces(
+    const FileState& file, QPointF point) const {
+  if (creating_ || detectionRoi_ || kind_ != Kind::Main ||
+      zoneAt(point) != Zone::Plot)
+    return {};
+  const auto plot = plotRect();
+  // Expand the inverse transform slightly for the broad phase. The existing
+  // projected, clipped QRectF test decides edge inclusivity and final hits.
+  const QPointF roundingMargin(0.01, 0.01);
+  const auto first = fromPixel(point - roundingMargin, file.view);
+  const auto last = fromPixel(point + roundingMargin, file.view);
+  const auto firstSample = offsetSample(file.view.time.begin,
+      std::floor(std::min(first.sample, last.sample)), file.view.time.end);
+  const auto lastSample = offsetSample(file.view.time.begin,
+      std::ceil(std::max(first.sample, last.sample)), file.view.time.end);
+  const ViewRange query{{firstSample, lastSample},
+                        {std::min(first.frequency, last.frequency),
+                         std::max(first.frequency, last.frequency)}};
+  auto pieces = markOverlayIndex(file).query(query);
+  std::erase_if(pieces, [&](MarkPiece piece) {
+    const auto& mark = file.marks[piece.mark];
+    const auto& range =
+        mark.segments.empty() ? *mark.observation : mark.segments[piece.segment].range;
+    return !markRect(range).intersected(plot).contains(point);
+  });
+  std::sort(pieces.begin(), pieces.end(), [](MarkPiece a, MarkPiece b) {
+    return a.mark == b.mark ? a.segment < b.segment : a.mark > b.mark;
+  });
+  return pieces;
+}
+
+PlotWidget::Hit PlotWidget::pieceHit(const FileState& file, MarkPiece piece) const {
+  const auto& mark = file.marks[piece.mark];
+  return {mark.id, 0, false,
+          mark.segments.empty() ? std::string{} : mark.segments[piece.segment].id};
+}
+
 std::vector<std::string> PlotWidget::marksAt(QPointF point) const {
   std::vector<std::string> ids;
+  std::unordered_set<std::string> seen;
   for (const auto& hit : markChoicesAt(point))
-    if (std::find(ids.begin(), ids.end(), hit.id) == ids.end())
-      ids.push_back(hit.id);
+    if (seen.insert(hit.id).second) ids.push_back(hit.id);
   return ids;
 }
 void PlotWidget::addMarkChoices(QMenu* menu, const std::vector<Hit>& hits,
@@ -2887,7 +3337,7 @@ void PlotWidget::addMarkChoices(QMenu* menu, const std::vector<Hit>& hits,
   const auto fileId = file->metadata.id;
   const QStringList sources{"原始标签", "手动", "算法"};
   for (const auto& hit : hits) {
-    const auto* annotation = findAnnotation(*file, hit.id);
+    const auto* annotation = overlayMark(*file, hit.id);
     if (!annotation) continue;
     const auto segment = std::find_if(
         annotation->segments.begin(), annotation->segments.end(),
@@ -2933,12 +3383,18 @@ void PlotWidget::selectAt(QPointF point, Qt::KeyboardModifiers modifiers) {
 }
 PlotWidget::Hit PlotWidget::hitMark(QPointF point) const {
   const auto* file = session_.activeFile();
+  return file ? hitMark(point, pointMarkPieces(*file, point)) : Hit{};
+}
+
+PlotWidget::Hit PlotWidget::hitMark(QPointF point,
+                                   const std::vector<MarkPiece>& pieces) const {
+  const auto* file = session_.activeFile();
   const auto plot = plotRect();
   if (!file || creating_ || detectionRoi_ || kind_ != Kind::Main ||
       zoneAt(point) != Zone::Plot)
     return {};
   std::vector<const Mark*> selected;
-  if (const auto* current = findMark(*file, file->activeMarkId);
+  if (const auto* current = overlayMark(*file, file->activeMarkId);
       current && (activeSegment(*current) || current->observation))
     selected.push_back(current);
   for (const auto* mark : selected) {
@@ -2996,21 +3452,18 @@ PlotWidget::Hit PlotWidget::hitMark(QPointF point) const {
   }
   // Other selected objects retain their existing body-drag gesture. Their
   // resize handles are displayed only after the drag makes them current.
-  const std::unordered_set<std::string> selectedIds(
-      file->selectedMarkIds.begin(), file->selectedMarkIds.end());
-  for (auto it = file->marks.rbegin(); it != file->marks.rend(); ++it) {
-    if (!selectedIds.contains(it->id) || it->id == file->activeMarkId ||
-        !showsMark(*file, *it))
+  const auto& selectedIds = markOverlayIndex(*file).selected(
+      *file, session_.annotations().selectionRevision());
+  for (const auto piece : pieces) {
+    const auto& mark = file->marks[piece.mark];
+    if (!selectedIds.contains(mark.id) || mark.id == file->activeMarkId ||
+        (!mark.segments.empty() &&
+         mark.segments[piece.segment].id != mark.activeSegmentId))
       continue;
-    if ((activeSegment(*it) || it->observation) &&
-        markRect(activeSegment(*it) ? it->range : *it->observation)
-            .intersected(plot)
-            .contains(point) &&
-        session_.annotations().canEdit(*file, it->id))
-      return {it->id, Move, true, it->activeSegmentId};
+    if (session_.annotations().canEdit(*file, mark.id))
+      return {mark.id, Move, true, mark.activeSegmentId};
   }
-  const auto hits = markChoicesAt(point);
-  return hits.empty() ? Hit{} : hits.front();
+  return pieces.empty() ? Hit{} : pieceHit(*file, pieces.front());
 }
 void PlotWidget::updateHover(QPointF point) {
   const auto* file = session_.activeFile();
@@ -3028,15 +3481,12 @@ void PlotWidget::updateHover(QPointF point) {
     emit interactionHint("全局导航：滚轮缩放 · 拖动范围平移 · 单击跳转");
     return;
   }
-  const auto hit = gesture_ ? Hit{} : hitMark(point);
-  const auto underPointer =
-      gesture_ ? std::vector<Hit>{} : markChoicesAt(point);
-  setHoveredMark(underPointer.empty()
-                     ? QString{}
-                     : QString::fromStdString(underPointer.front().id),
-                 underPointer.empty()
-                     ? QString{}
-                     : QString::fromStdString(underPointer.front().segmentId));
+  const auto pieces = gesture_ ? std::vector<MarkPiece>{}
+                                : pointMarkPieces(*file, point);
+  const auto hit = gesture_ ? Hit{} : hitMark(point, pieces);
+  const auto underPointer = pieces.empty() ? Hit{} : pieceHit(*file, pieces.front());
+  setHoveredMark(QString::fromStdString(underPointer.id),
+                 QString::fromStdString(underPointer.segmentId));
   if (gesture_)
     setCursor(gesture_->tool == Tool::MarkEdit
                   ? gesture_->edges == Move ? Qt::ClosedHandCursor
@@ -3060,7 +3510,7 @@ void PlotWidget::updateHover(QPointF point) {
                : "检测 ROI：拖动预览 · Enter 确认 · Esc 恢复前一工具";
   else if (creating_ && kind_ == Kind::Main)
     hint = "持续选择信号：拖动创建 · 右键菜单关闭 · Esc 退出";
-  else if (const auto* mark = findMark(*file, hit.id))
+  else if (const auto* mark = overlayMark(*file, hit.id))
     hint = QString::fromStdString(mark->name) +
            (hit.selected ? "：拖动移动 · 边线和顶点调整"
                          : "：单击选中 · 拖动空白区域放大");
@@ -3207,8 +3657,15 @@ void PlotWidget::mouseMoveEvent(QMouseEvent* event) {
     emit cursorChanged(cursorSample_, cursorFrequency_);
   }
   if (!gesture_) {
+    const auto previousZone = hoverZone_;
     updateHover(point);
-    repaintChart();
+    const auto axis = [](Zone zone) {
+      return zone == Zone::XAxis || zone == Zone::YAxis;
+    };
+    if (hoverZone_ != previousZone && (axis(previousZone) || axis(hoverZone_)))
+      repaintChart();
+    else
+      refreshCursorOverlay();
     return;
   }
   auto& gesture = *gesture_;
@@ -3304,6 +3761,7 @@ void PlotWidget::mouseMoveEvent(QMouseEvent* event) {
     const auto shifted =
         chart_interaction::panByFraction({low, high}, dy / plot.height());
     session_.setAuxiliaryRange(shifted.first, shifted.last, false);
+    emit auxiliaryRangePreviewChanged();
   } else if (gesture.tool == Tool::PanTime ||
              gesture.tool == Tool::PanFrequency ||
              gesture.tool == Tool::Navigate) {
@@ -3345,7 +3803,7 @@ void PlotWidget::mouseMoveEvent(QMouseEvent* event) {
   if (gesture.tool == Tool::MarkEdit || gesture.tool == Tool::AuxiliaryY ||
       gesture.tool == Tool::PanTime || gesture.tool == Tool::PanFrequency ||
       gesture.tool == Tool::Navigate)
-    emit stateChanged();
+    emit viewPreviewChanged();
 }
 void PlotWidget::finishGesture(Qt::KeyboardModifiers modifiers) {
   if (!gesture_) return;
@@ -3534,6 +3992,7 @@ void PlotWidget::wheelEvent(QWheelEvent* event) {
         {file->display.auxiliaryMin, file->display.auxiliaryMax}, factor,
         1.0 - y);
     session_.setAuxiliaryRange(range.first, range.last, false);
+    emit auxiliaryRangePreviewChanged();
   } else {
     auto next = file->view;
     if (axis == WheelAxis::Frequency) {
@@ -3558,7 +4017,7 @@ void PlotWidget::wheelEvent(QWheelEvent* event) {
   }
   wheelTimer_.start();
   updateHover(event->position());
-  emit stateChanged();
+  emit viewPreviewChanged();
   repaintChart();
 }
 QMenu* PlotWidget::createContextMenu(const QPoint& point) {
@@ -3792,6 +4251,7 @@ bool PlotWidget::event(QEvent* event) {
                   (event->type() == QEvent::WindowDeactivate ||
                    event->type() == QEvent::Hide));
   else if (event->type() == QEvent::Leave && !gesture_) {
+    const auto previousZone = hoverZone_;
     hoverPosition_.reset();
     QToolTip::hideText();
     hoverZone_ = Zone::None;
@@ -3799,7 +4259,10 @@ bool PlotWidget::event(QEvent* event) {
     setProperty("interactionZone", static_cast<int>(hoverZone_));
     setCursor(Qt::ArrowCursor);
     emit interactionHint("鼠标指向图谱查看操作提示");
-    repaintChart();
+    if (previousZone == Zone::XAxis || previousZone == Zone::YAxis)
+      repaintChart();
+    else
+      refreshCursorOverlay();
   }
   return QWidget::event(event);
 }

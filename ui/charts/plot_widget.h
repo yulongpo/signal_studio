@@ -20,6 +20,7 @@
 
 class QMenu;
 class QPointingDevice;
+class QRegion;
 
 namespace signalstudio {
 class AcceleratedSurface;
@@ -115,6 +116,8 @@ class PlotWidget : public QWidget {
  signals:
   void axisDescriptionChanged();
   void stateChanged();
+  void viewPreviewChanged();
+  void auxiliaryRangePreviewChanged();
   void statusMessage(const QString& text);
   void markSelectionRequested(const QString& id,
                               Qt::KeyboardModifiers modifiers);
@@ -202,6 +205,17 @@ class PlotWidget : public QWidget {
   std::optional<ViewRange> detectionRoiRange(const Gesture& gesture) const;
   QRectF markRect(const ViewRange&) const;
   bool showsMark(const FileState&, const Annotation&) const;
+  struct MarkPiece {
+    std::size_t mark = 0, segment = 0;
+    auto operator<=>(const MarkPiece&) const = default;
+  };
+  struct MarkOverlayIndex;
+  const MarkOverlayIndex& markOverlayIndex(const FileState&) const;
+  const Annotation* overlayMark(const FileState&, const std::string& id) const;
+  std::vector<MarkPiece> pointMarkPieces(const FileState&, QPointF) const;
+  Hit hitMark(QPointF, const std::vector<MarkPiece>&) const;
+  Hit pieceHit(const FileState&, MarkPiece) const;
+  QRegion drawHoveredAnnotation(QPainter&);
   std::vector<Hit> markChoicesAt(QPointF) const;
   std::vector<std::string> marksAt(QPointF) const;
   void addMarkChoices(QMenu*, const std::vector<Hit>&, Qt::KeyboardModifiers);
@@ -220,7 +234,8 @@ class PlotWidget : public QWidget {
   std::pair<QRectF, QRectF> heatmapPlacement() const;
   void paintScene(QPainter& painter, bool accelerated);
   void repaintChart();
-  void drawCursors(QPainter& painter, bool inverseMask = false);
+  void refreshCursorOverlay();
+  QRegion drawCursors(QPainter& painter, bool inverseMask = false);
   void pinAt(QPointF point);
   void expandAnalysisTime();
   Session& session_;
@@ -232,6 +247,7 @@ class PlotWidget : public QWidget {
   bool formalDetectionSuppressed_ = false;
   std::string selectedPreviewId_;
   std::uint64_t detectionPreviewDropped_ = 0;
+  mutable std::unique_ptr<MarkOverlayIndex> markOverlayIndex_;
   std::optional<Gesture> gesture_;
   QTimer wheelTimer_;
   QTimer renderSettleTimer_;
@@ -260,7 +276,7 @@ class PlotWidget : public QWidget {
   bool navigationCurvePending_ = false, navigationCurveCompleted_ = false;
   QString curveError_;
   quint64 curveRequestGeneration_ = 0;
-  bool curvePending_ = false, curveCompleted_ = false;
+  bool curvePending_ = false, curveCompleted_ = false, curveDeferred_ = false;
   std::vector<float> curveSource_;
   std::shared_ptr<const SpectralFrame> averagePower_;
   std::vector<display::TracePoint> curveTrace_;
@@ -270,6 +286,7 @@ class PlotWidget : public QWidget {
   std::array<QPainterPath, 2> navigationPaths_;
   std::array<std::vector<QLineF>, 2> navigationSegments_;
   quint64 curveGenerations_ = 0, curveReductions_ = 0, curveCacheHits_ = 0;
+  quint64 curveGeometryRevision_ = 0, gpuChartGeometryBuilds_ = 0;
   QImage heatmap_;
   QSize heatSize_;
   AcceleratedSurface* surface_ = nullptr;

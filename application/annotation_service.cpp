@@ -993,7 +993,10 @@ AnnotationService::GuardedSelection AnnotationService::captureGuarded(
 }
 void AnnotationService::notifyGuardedChange(const GuardedSelection& before,
                                             const FileState& file) {
-  if (captureGuarded(file) != before) notifyWrote();
+  if (captureGuarded(file) != before) {
+    ++selectionRevision_;
+    notifyWrote();
+  }
 }
 void AnnotationService::record(FileState& file, Command command) {
   auto& history = histories_[file.metadata.id];
@@ -1007,6 +1010,7 @@ void AnnotationService::record(FileState& file, Command command) {
     history.bytes -= history.past.front().bytes;
     history.past.erase(history.past.begin());
   }
+  ++presentationRevision_;
   notifyWrote();
 }
 
@@ -1187,7 +1191,10 @@ AnnotationResult AnnotationService::publishSourceSet(
   // Source imports and worker publications are source-management operations,
   // outside the manual undo stack. Conversion publishes a new Manual set.
   if (source == AnnotationSource::Manual) record(file, std::move(command));
-  else notifyWrote();
+  else {
+    ++presentationRevision_;
+    notifyWrote();
+  }
   refreshChannelSourceRelations(file);
   return success(id, true);
 }
@@ -2443,6 +2450,7 @@ AnnotationResult AnnotationService::undo(FileState& file) {
   if (!result) return result;
   history.future.push_back(std::move(history.past.back()));
   history.past.pop_back();
+  ++presentationRevision_;
   return result;
 }
 AnnotationResult AnnotationService::redo(FileState& file) {
@@ -2456,6 +2464,7 @@ AnnotationResult AnnotationService::redo(FileState& file) {
   if (!result) return result;
   history.past.push_back(std::move(history.future.back()));
   history.future.pop_back();
+  ++presentationRevision_;
   return result;
 }
 bool AnnotationService::canUndo(const FileState& file) const {

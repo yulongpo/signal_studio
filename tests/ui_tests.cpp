@@ -3433,8 +3433,25 @@ void UiTests::displayOnlyChangesPreserveBusinessViewAndPowerCache() {
   const auto initialSamples = plot->powerGenerationCount();
   QVERIFY(initialSamples > 0);
   const auto view = window.session().activeFile()->view;
-  palette->setCurrentIndex(1);
-  QCoreApplication::processEvents();
+  const auto initialRender = plot->renderStatistics();
+  QVERIFY(palette->count() > 1);
+  palette->setCurrentIndex((palette->currentIndex() + 1) % palette->count());
+  QTRY_VERIFY_WITH_TIMEOUT(plot->isDisplaySettled(), 5000);
+  const auto paletteRender = plot->renderStatistics();
+  QCOMPARE(paletteRender.value("colorTransformGenerations"),
+           initialRender.value("colorTransformGenerations"));
+  QCOMPARE(paletteRender.value("textureUploads"),
+           initialRender.value("textureUploads"));
+  if (plot->gpuReady()) {
+    QCOMPARE(paletteRender.value("gpuPaletteUploads").toInteger(),
+             initialRender.value("gpuPaletteUploads").toInteger() + 1);
+    const auto format = paletteRender.value("heatmapTextureFormat").toString();
+    QVERIFY(format == "R8" || format == "RGBA8");
+    QCOMPARE(paletteRender.value("lastHeatmapUploadBytes").toInteger(),
+             paletteRender.value("heatmapWidth").toInteger() *
+                 paletteRender.value("heatmapHeight").toInteger() *
+                 (format == "R8" ? 1 : 4));
+  }
   QCOMPARE(plot->powerGenerationCount(), initialSamples);
   QTest::mouseMove(plot, plot->plotRect().center().toPoint(), 10);
   QCoreApplication::processEvents();

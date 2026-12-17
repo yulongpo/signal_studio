@@ -258,7 +258,33 @@ private:
     SpectralAnalysisPlan plan_;ZoomTransform transform_;std::vector<double> window_;
     int taperLength_=0;std::vector<std::vector<double>> tapers_;
 };
+
+struct SpectrogramFrameLayout {
+    std::uint64_t hop;
+    std::uint64_t complete;
+    std::uint64_t count;
+};
+
+SpectrogramFrameLayout frameLayout(const SpectralAnalysisPlan& plan, TimeRange view,
+    int maximumFrames, int minimumFrames) {
+    if (!plan.valid || view.end <= view.begin) return {};
+    const auto span = view.end - view.begin;
+    const auto hop = std::max<std::uint64_t>(
+        1, static_cast<std::uint64_t>(plan.inputSamples * (1 - plan.parameters.overlap)));
+    const auto complete = span >= plan.inputSamples ? 1 + (span - plan.inputSamples) / hop : 0;
+    const auto budget = std::max(10, std::min(8'000'000 / plan.analysisSamples, 8'000'000 / plan.points));
+    const auto minimum = std::clamp(minimumFrames, 1, budget);
+    const auto count = std::min<std::uint64_t>(std::max<std::uint64_t>(complete, minimum),
+        std::clamp(maximumFrames, minimum, budget));
+    return {hop, complete, count};
 }
+}
+
+std::uint64_t spectrogramFrameCount(const SpectralAnalysisPlan& plan, TimeRange view,
+    int maximumFrames, int minimumFrames) {
+    return frameLayout(plan, view, maximumFrames, minimumFrames).count;
+}
+
 std::shared_ptr<SpectrogramData> analyzeSpectrogram(const SpectralSource& source,TimeRange view,
     FrequencyRange frequency,int points,int maximumFrames,const SpectralCancel& cancel) {
     return analyzeSpectrogram(source,view,frequency,points,maximumFrames,SpectrogramSettings{},1,cancel);
@@ -271,10 +297,7 @@ std::shared_ptr<SpectrogramData> analyzeSpectrogram(const SpectralSource& source
     if(!plan.valid){output->error=plan.reason;return output;}
     if(view.end<=view.begin){output->error="没有有效分析数据";return output;}
     const auto span=view.end-view.begin;
-    auto hop=std::max<std::uint64_t>(1,static_cast<std::uint64_t>(plan.inputSamples*(1-settings.parameters.overlap)));
-    const auto complete=span>=plan.inputSamples?1+(span-plan.inputSamples)/hop:0;
-    const auto budget=std::max(10,std::min(8'000'000/plan.analysisSamples,8'000'000/points));
-    const auto count=std::min<std::uint64_t>(std::max<std::uint64_t>(complete,std::max(1,minimumFrames)),std::clamp(maximumFrames,std::max(1,minimumFrames),budget));
+    const auto [hop, complete, count] = frameLayout(plan, view, maximumFrames, minimumFrames);
     output->adjustedOverlap=complete<static_cast<std::uint64_t>(minimumFrames);
     output->effectiveHop=output->adjustedOverlap?static_cast<double>(span)/count:count>1?static_cast<double>((complete-1)*hop)/(count-1):static_cast<double>(hop);
     output->requestedOverlap=settings.parameters.overlap;output->effectiveOverlap=1-std::min(output->effectiveHop,static_cast<double>(plan.inputSamples))/plan.inputSamples;
@@ -349,21 +372,39 @@ std::vector<float> spectrumDb(const SpectralFrame& frame) {
     for (std::size_t bin = 0; bin < values.size(); ++bin) values[bin] = frame.dbAt(bin);
     return values;
 }
-std::vector<float> spectralRaster(const SpectrogramData& data, int width, int height, MainMode mode) {
+std::vector<float> spectralRaster(const SpectrogramData& data, int width, int height, MainMode mode,
+    const SpectralCancel& cancel) {
     if (data.frames.empty() || width < 1 || height < 1) return {};
     std::vector<float> raster(static_cast<std::size_t>(width) * height);
     const bool waterfall = mode == MainMode::Waterfall;
-    for (int y = 0; y < height; ++y) for (int x = 0; x < width; ++x) {
-        const double t = (waterfall ? y + .5 : x + .5) / (waterfall ? height : width);
-        const auto* frame = data.frameAtFraction(t);
-        const int axis = waterfall ? x : height - y - 1, extent = waterfall ? width : height;
-        const auto first = static_cast<std::size_t>(axis) * frame->linearPower.size() / extent;
-        const auto last = std::min(frame->linearPower.size(), std::max(first + 1,
-            static_cast<std::size_t>(axis + 1) * frame->linearPower.size() / extent));
-        const auto begin = std::min(first, frame->linearPower.size() - 1);
-        float power = 0;
-        for (auto bin = begin; bin < last; ++bin) power = std::max(power, frame->linearPower[bin]);
-        raster[static_cast<std::size_t>(y) * width + x] = static_cast<float>(10 * std::log10(std::max(power, 1e-20f)));
+    const int timePixels = waterfall ? height : width;
+    const int frequencyPixels = waterfall ? width : height;
+    std::vector<float> reducedFrame(frequencyPixels);
+    const SpectralFrame* previous = nullptr;
+    for (int time = 0; time < timePixels; ++time) {
+        if (stopped(cancel)) return {};
+        const auto* frame = data.frameAtFraction((time + .5) / timePixels);
+        // Display positions are ordered, so consecutive pixels referencing the
+        // same frame share all frequency reductions and dB conversions.
+        if (frame != previous) {
+            const auto& values = frame->linearPower;
+            for (int frequency = 0; frequency < frequencyPixels; ++frequency) {
+                const auto first = static_cast<std::size_t>(frequency) * values.size() / frequencyPixels;
+                const auto last = std::min(values.size(), std::max(first + 1,
+                    static_cast<std::size_t>(frequency + 1) * values.size() / frequencyPixels));
+                float power = 0;
+                for (auto bin = first; bin < last; ++bin) power = std::max(power, values[bin]);
+                reducedFrame[frequency] = static_cast<float>(10 * std::log10(std::max(power, 1e-20f)));
+            }
+            previous = frame;
+        }
+        if (waterfall) {
+            std::copy(reducedFrame.begin(), reducedFrame.end(),
+                raster.begin() + static_cast<std::size_t>(time) * width);
+        } else {
+            for (int frequency = 0; frequency < frequencyPixels; ++frequency)
+                raster[static_cast<std::size_t>(height - frequency - 1) * width + time] = reducedFrame[frequency];
+        }
     }
     return raster;
 }

@@ -3,6 +3,7 @@
 #include <QImage>
 #include <QJsonObject>
 #include <QRhiWidget>
+#include <QRegion>
 #include <QRectF>
 #include <QString>
 
@@ -23,6 +24,8 @@ class AcceleratedSurface : public QRhiWidget {
     Q_OBJECT
 public:
     using PainterCallback = std::function<void(QPainter&)>;
+    // Paint in widget coordinates and return the logical region touched.
+    using RegionPainterCallback = std::function<QRegion(QPainter&)>;
     // Coordinates are widget-relative fractions: (0,0) is the top left and
     // (1,1) the bottom right. Convert to backend NDC only at GPU upload time.
     struct ChartVertex { float x = 0, y = 0, r = 1, g = 1, b = 1, a = 1; };
@@ -32,26 +35,43 @@ public:
         quint32 vertexCount = 0;
     };
     struct GpuChartVertex { float x = 0, y = 0, u = 0, v = 0; };
+    struct MarkBox { float x, y, width, height, r, g, b; };
 
     explicit AcceleratedSurface(QWidget* parent = nullptr);
     ~AcceleratedSurface() override;
 
     void setPainter(PainterCallback painter);
+    void setInteractionPainter(RegionPainterCallback painter);
     void setInversePainter(PainterCallback painter);
+    void setInverseRegionPainter(RegionPainterCallback painter);
     void setChartGeometry(std::vector<ChartVertex> vertices, std::vector<ChartDrawCall> draws,
                           const QString& revision, const QRectF& clipRect = {});
+    bool chartGeometryMatches(const QString& revision, const QRectF& clipRect) const {
+        return chartGeometryRevision_ == revision && chartClipRect_ == clipRect;
+    }
     void setHeatmap(const QImage& image, const QRectF& target, const QString& revision,
                     const QImage& palette = {});
     void setHeatmapSourceRect(const QRectF& normalizedSource);
     void invalidateOverlay();
+    void invalidateInteractionOverlay();
+    void invalidateCursorOverlay();
+    bool canBatchMarkBoxes();
+    void setMarkBoxes(std::vector<MarkBox> boxes, const QRectF& clip);
     bool isReady() const;
     QString backendDescription() const;
     quint64 textureUploadCount() const { return textureUploads_; }
+    quint64 heatmapUploadBytes() const { return heatmapUploadBytes_; }
+    quint64 lastHeatmapUploadBytes() const { return lastHeatmapUploadBytes_; }
+    QString heatmapTextureFormat() const;
     quint64 completedFrameCount() const { return completedFrames_; }
     quint64 overlayUploadCount() const { return overlayUploads_; }
     quint64 inverseOverlayDrawCallCount() const { return inverseOverlayDrawCalls_; }
-    bool hasPendingUploads() const { return heatmapDirty_ || overlayDirty_ || chartGeometryDirty_ || paletteDirty_ || chartPaletteDirty_; }
+    bool hasPendingUploads() const {
+        return heatmapDirty_ || overlayDirty_ || interactionOverlay_.dirty ||
+               inverseOverlay_.dirty || chartGeometryDirty_ || paletteDirty_ || chartPaletteDirty_;
+    }
     quint64 chartVertexUploadCount() const { return chartVertexUploads_; }
+    quint64 chartVertexUploadBytes() const { return chartVertexUploadBytes_; }
     quint64 chartDrawCallCount() const { return chartDrawCalls_; }
     quint64 heatmapDrawCallCount() const { return heatmapDrawCalls_; }
     QRectF heatmapTargetRect() const { return target_; }
@@ -86,18 +106,32 @@ private:
     bool createResources();
     bool ensurePipeline();
     bool ensureChartBuffer();
+    bool prepareMarkBoxes(QRhiResourceUpdateBatch* updates);
+    void drawMarkBoxes(QRhiCommandBuffer* commandBuffer, QSize output);
     bool ensureChartPaletteTexture();
-    enum class TextureLayer { Heatmap, Overlay, InverseOverlay };
+    enum class TextureLayer { Heatmap, Overlay, InteractionOverlay, InverseOverlay };
+    struct PatchOverlay {
+        QImage image;
+        QRegion painted;
+        quint64 uploads = 0;
+        quint64 uploadBytes = 0;
+        bool dirty = false;
+        bool initialize = true;
+    };
     bool ensureTexture(TextureLayer layer, const QSize& pixelSize);
+    bool preparePatchOverlay(QRhiResourceUpdateBatch* updates, TextureLayer layer,
+                             PatchOverlay& overlay, const RegionPainterCallback& painter);
     bool ensurePaletteTexture();
     bool prepareUploads(QRhiResourceUpdateBatch* updates);
     void fail(const QString& reason);
 
     PainterCallback painter_;
-    PainterCallback inversePainter_;
+    RegionPainterCallback interactionPainter_;
+    RegionPainterCallback inversePainter_;
     QImage heatmap_;
     QImage overlay_;
-    QImage inverseOverlay_;
+    PatchOverlay interactionOverlay_;
+    PatchOverlay inverseOverlay_;
     QImage palette_;
     QImage chartPalette_;
     QRectF target_;
@@ -117,10 +151,19 @@ private:
     bool supportedApi_ = true;
     qreal overlayDpr_ = 0;
     quint64 textureUploads_ = 0;
+    quint64 heatmapUploadBytes_ = 0;
+    quint64 lastHeatmapUploadBytes_ = 0;
     quint64 completedFrames_ = 0;
     quint64 overlayUploads_ = 0;
+    quint64 staticOverlayUploads_ = 0;
+    quint64 staticOverlayUploadBytes_ = 0;
+    std::vector<MarkBox> markBoxes_;
+    QRectF markClipRect_;
+    bool markBoxesDirty_ = true;
+    quint64 markBoxDrawCalls_ = 0;
     quint64 inverseOverlayDrawCalls_ = 0;
     quint64 chartVertexUploads_ = 0;
+    quint64 chartVertexUploadBytes_ = 0;
     quint64 chartDrawCalls_ = 0;
     quint64 heatmapDrawCalls_ = 0;
     quint64 paletteUploads_ = 0;

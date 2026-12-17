@@ -60,6 +60,8 @@ function(ss_add_graphics_shaders target resource_name)
         BASE "${CMAKE_SOURCE_DIR}/ui/charts/shaders"
         FILES
             "${CMAKE_SOURCE_DIR}/ui/charts/shaders/heatmap.frag"
+            "${CMAKE_SOURCE_DIR}/ui/charts/shaders/mark_boxes.vert"
+            "${CMAKE_SOURCE_DIR}/ui/charts/shaders/mark_boxes.frag"
             "${CMAKE_SOURCE_DIR}/ui/charts/shaders/texture.vert"
             "${CMAKE_SOURCE_DIR}/ui/charts/shaders/texture.frag"
     )
